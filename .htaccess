@@ -1,0 +1,30 @@
+# Shared-hosting deploy: this repository root IS the document root
+# (public_html). Apache must be configured with AllowOverride All so this
+# file takes effect. Everything outside public/ is either denied outright
+# or rewritten into public/.
+
+Options -Indexes -MultiViews
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # 1) Fail closed for sensitive paths and files (403 Forbidden).
+  RewriteRule ^(\.git|\.github|\.env.*|config\.local\.php|config\.local\.example\.php|src|tests|database|docs|scripts|docker)(/|$) - [F,L]
+  RewriteRule ^(compose\.ya?ml|Dockerfile|docker-compose[^/]*\.ya?ml)(/|$) - [F,L]
+
+  # 2) Serve everything else from public/.
+  RewriteCond %{REQUEST_URI} !^/public/
+  RewriteRule ^(.*)$ public/$1 [L]
+</IfModule>
+
+# Belt and braces: even if mod_rewrite is unavailable or a rule is missed,
+# never serve dotfiles, secrets, sources, SQL or logs.
+<FilesMatch "(^\.|\.(env|sql|log|ini|conf|sh|md)$)">
+  Require all denied
+</FilesMatch>
+<IfModule !mod_authz_core.c>
+  <FilesMatch "(^\.|\.(env|sql|log|ini|conf|sh|md)$)">
+    Order allow,deny
+    Deny from all
+  </FilesMatch>
+</IfModule>

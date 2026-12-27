@@ -1,0 +1,20 @@
+.env
+.env.*
+!.env.example
+config.local.php
+vendor/
+node_modules/
+.coverage/
+.phpunit.cache/
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+# Local Docker development environment only — NOT deployed, NOT in the repo
+# (shared-hosting deploy does not use Docker; see docs and README).
+Dockerfile
+compose.yaml
+docker/
+docker-compose*.yaml
+docker-compose*.yml
