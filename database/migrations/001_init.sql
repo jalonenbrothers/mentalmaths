@@ -34,3 +34,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     UNIQUE KEY uq_session_question (session_id, question_no),
     CONSTRAINT fk_attempts_session FOREIGN KEY (session_id) REFERENCES practice_sessions(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Versioned migration: this file is applied by bin/migrate.php and
+-- recorded in the schema_migrations ledger. Do not edit once applied
+-- (the ledger checksum will fail closed); add a new migration instead.

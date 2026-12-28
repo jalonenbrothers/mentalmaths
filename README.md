@@ -112,10 +112,65 @@ A Git push can trigger this helper in a post-receive hook or CI action when your
 The active question lives in the PHP server session. Closing the browser may end the active round, but **finished results remain** against the 90-day anonymous guest cookie. Clearing cookies, switching browser/device or private browsing creates a separate identity; there is no account or recovery yet. A new round replaces the unfinished one in the current session. Offline mode is not included. This initial code has unit tests but still needs Docker-backed API integration tests and in-browser accessibility verification before a public release. The current guest cookie expiry does not itself delete database records; add retention/purge before deployment.
 
 The first build deliberately avoids scoring pressure and competition. Accuracy is displayed for finished sessions only. This version is a local-development MVP, **not a child-privacy-compliant public production service by itself**.
-
 ---
 
-## Shared-hosting deployment (MVP-style git-push deploy)
+## Canonical development setup
+
+    git clone <this repo> && cd mentalmaths
+    cp .env.example .env         # set DB_PASSWORD + DB_ROOT_PASSWORD
+    bash scripts/dev-setup.sh    # generates the UNTRACKED Docker dev env
+    docker compose up -d --build
+    bash scripts/migrate.sh      # versioned migrations (ledger-based)
+    bash scripts/test.sh         # ONE command: lint + native unit + integration
+
+- `scripts/dev-setup.sh` recreates the local-only Docker environment
+  (`Dockerfile`, `compose.yaml`, `docker/`). These files are deliberately
+  **not tracked in git**: shared-hosting deployment does not use Docker,
+  and a fresh clone gets them back with one script.
+- `docker/site.conf` points the dev document root at the **repository
+  root** on purpose — it simulates the shared-hosting layout (repo in
+  `public_html`), so the root `.htaccess` does all routing and hardening
+  work in development exactly as in production.
+- `scripts/test.sh` runs all three suites inside the container:
+  1. PHP lint over `src/ public/ tests/ bin/`
+  2. the native unit runner (`php tests/run.php` — the original 8 tests)
+  3. the PHPUnit integration suite against an **isolated test database**
+     (`mental_maths_test`, dropped and recreated per run) plus HTTP API
+     tests through a throwaway `php -S` bound to that test database.
+- Dev URLs: app `http://localhost:8088`, phpMyAdmin `http://localhost:8089`.
+- Dev-only Composer: `composer install` pulls **PHPUnit only**
+  (`require-dev`); the application itself has zero runtime packages.
+
+### Versioned migrations
+
+- Schema lives in `database/migrations/NNN_name.sql`, applied in sorted
+  order by `bin/migrate.php` (CLI only) and recorded in the
+  `schema_migrations` ledger (name + SHA-256 checksum).
+- The runner **fails closed** if an applied migration file was edited or
+  removed, and never re-applies a recorded migration.
+- MySQL DDL auto-commits, so a migration file is NOT wrapped in one
+  transaction: every statement must succeed before the ledger row is
+  written. A failed migration leaves no ledger entry and must be
+  resolved by the operator.
+- Do not run migrations from the web; do not edit an applied file — add
+  a new one.
+
+### What the integration suite covers
+
+Database level (`DatabaseRoundIntegrationTest`): full start→answer→next
+→complete lifecycle persistence; **wrong-first-answer persistence
+(regression for the MYSQL_ATTR_FOUND_ROWS fix)**; double submission
+rejected and scored once; the `(session_id, question_no)` unique
+constraint enforced at SQL level; stats accuracy; session loss drops the
+active game but keeps database stats.
+
+HTTP level (`HttpApiTest`): the same lifecycle over HTTP; **CSRF failure
+returns 419, never 500 (regression for the status-line fix)**; invalid
+JSON body → 400; wrong method → 405; unsupported skill → 422; duplicate
+answer → 409 with no score inflation; cross-browser guest isolation;
+session loss over HTTP.
+
+## Staging deployment (shared hosting, git-push)
 
 The repository root is designed to be deployed **directly into the
 document root** (`public_html`) of a shared host, exactly like the other
@@ -132,40 +187,27 @@ MVP apps — with the application still living safely inside `public/`:
   `health.php`, `assets/`).
 - **Configuration** on the host: create `config.local.php` (see
   `config.local.example.php`) outside `public/` — it is git-ignored and
-  blocked by the root `.htaccess`. Load the schema once via
-  `database/init/001_schema.sql`.
+  blocked by the root `.htaccess`. Never put production credentials in
+  `.env` files on the host.
+- **Schema**: run `php bin/migrate.php` from the host CLI once after the
+  first deploy (migrations are versioned; the ledger prevents drift).
+- CI (GitHub Actions) runs the same suites: lint + native unit tests, and
+  an integration job with a real MariaDB service, migrations, and the
+  full PHPUnit suite — a green CI run is the pre-deploy gate.
 
-### Local development (Docker — NOT part of the repo)
+## Notes from integration testing
 
-The Docker environment is deliberately **git-ignored** (`Dockerfile`,
-`compose.yaml`, `docker/`): shared hosting does not use it, and it must
-never be deployed or committed. It exists only on the developer machine.
-`docker/site.conf` points the document root at the **repository root** on
-purpose — simulating the shared-hosting layout so the root `.htaccess`
-does all routing and hardening work in development exactly as in
-production.
-
-    cp .env.example .env        # set DB passwords
-    docker compose up -d --build
-    docker compose exec web php tests/run.php     # expect: 8 tests passed
-    # web: http://localhost:8088  phpMyAdmin: http://localhost:8089
-
-Verified locally against the simulated shared-hosting layout: site,
-health, API and assets serve 200; all protected paths 403; full
-10-question rounds persist with one attempt row per question; per-browser
-guest isolation holds; 419 (CSRF) / 422 (validation) / 405 (method)
-responses correct.
-
-### Notes from local integration testing
-
-Two upstream-starter bugs were found and fixed during this setup:
+Two upstream-starter bugs were found and fixed during setup, both now
+covered by regression tests in the integration suite:
 
 1. `http_response_code(419)` is silently mishandled: 419 is outside
    PHP's hard-coded status list, so mod_php emits a reason-phrase-less
    status line that Apache 2.4.72 overrides with 500 (while the access
    log even records 419). `public/api.php` now sends a well-formed
    `HTTP/1.1 419 Page Expired` line for such codes.
+   Regression: `HttpApiTest::testCsrfFailureReturns419Not500`.
 2. PDO's `rowCount()` on UPDATE reports *changed* rows by default, so a
    wrong first answer (which changes nothing) made the repository throw
-   "Practice session changed unexpectedly" and roll back a valid answer.
-   `Database::connect()` now sets `PDO::MYSQL_ATTR_FOUND_ROWS => true`.
+   "Practice session changed unexpectedly" and roll back a valid
+   answer. `Database::connect()` now sets `PDO::MYSQL_ATTR_FOUND_ROWS`.
+   Regression: `DatabaseRoundIntegrationTest::testWrongFirstAnswerPersists`.

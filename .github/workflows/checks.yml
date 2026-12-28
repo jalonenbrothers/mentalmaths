@@ -12,6 +12,44 @@ jobs:
           php-version: '8.4'
           coverage: none
       - name: PHP lint
-        run: find src public tests -name '*.php' -print0 | xargs -0 -n 1 php -l
-      - name: Unit tests
+        run: find src public tests bin -name '*.php' -print0 | xargs -0 -n 1 php -l
+      - name: Unit tests (native runner)
         run: php tests/run.php
+
+  integration-tests:
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_DATABASE: mental_maths
+          MARIADB_USER: maths_app
+          MARIADB_PASSWORD: ci-db-password
+          MARIADB_ROOT_PASSWORD: ci-root-password
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: '3306'
+      DB_NAME: mental_maths
+      DB_USER: maths_app
+      DB_PASSWORD: ci-db-password
+      DB_ROOT_USER: root
+      DB_ROOT_PASSWORD: ci-root-password
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+          extensions: pdo_mysql, curl
+      - name: Install dev dependencies (PHPUnit only)
+        run: composer install --no-interaction --no-progress
+      - name: Apply versioned migrations (dev database)
+        run: php bin/migrate.php
+      - name: Integration suite (isolated test DB + HTTP API)
+        run: vendor/bin/phpunit

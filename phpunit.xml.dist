@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="https://schema.phpunit.de/11.5/phpunit.xsd"
+         colors="true"
+         failOnWarning="true"
+         bootstrap="tests/integration/bootstrap.php"
+         cacheDirectory=".phpunit.cache">
+    <testsuites>
+        <!-- Database + HTTP integration suite: requires MariaDB access
+             (DB_ROOT_PASSWORD) and an isolated test database. See
+             tests/integration/bootstrap.php. -->
+        <testsuite name="integration">
+            <directory>tests/integration</directory>
+        </testsuite>
+    </testsuites>
+    <php>
+        <ini name="display_errors" value="1"/>
+        <ini name="error_reporting" value="E_ALL"/>
+    </php>
+</phpunit>
