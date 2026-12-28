@@ -41,3 +41,26 @@ green; the M2.1.1 run adds an `apache-smoke` job.
 
 **Still not verified here:** staging deployment (owner action — see the
 M2_1 review handoff §4 for the non-destructive staging checklist).
+
+---
+
+# Test report addendum — PR B / M2.2 durable storage (28 December 2026)
+
+**Scope:** migration 002 + `DurablePracticeRepository` + locking and
+concurrency tests only. No API/frontend change (PR C).
+
+| Check | Result | Notes |
+| --- | --- | --- |
+| Migration upgrade from seeded M2.1 schema | PASS | Scratch DB applies 001, seeds a completed round (10 attempts) + an active round (1 attempt), applies 002: completed round and attempts byte-preserved; legacy active round explicitly `abandoned` with `abandoned_at`, its history kept, **no questions fabricated**; new columns present; ledger records both; repeat run no-op. |
+| Fresh database, both migrations | PASS | All five tables created; zero rounds. |
+| Durable lifecycle (repository level) | PASS | Atomic start (session + Q1 in one tx); new round explicitly abandons the old; answer exactly-once with `scored`/`duplicate`/`stale` outcomes; wrong-first-answer persists (FOUND_ROWS regression, durable edition); `next` idempotent (lost-response retry returns the persisted question, cannot skip questions, requires the current question ANSWERED); full round completes; completed results read-only and recoverable; abandoned rounds never inflate stats; unanswered questions never expose their answer. |
+| Real concurrency | PASS | Held guest-row lock blocks a concurrent `start` (short lock-wait timeout), then exactly one active round after release; two independent connections racing an answer produce exactly one `scored` + one `duplicate` with one attempt row and the correct authoritative score; stale-tab answer after `next` is `stale`, never re-graded; guest isolation across connections enforced via profile_id ownership. |
+| Latent bug found and fixed | — | `practice_sessions.skill` was `VARCHAR(12)` but `'multiplication'` is 14 characters — a multiplication round could never be persisted in strict mode. Widened to `VARCHAR(20)` in 002 (forward-only; 001 untouched). |
+
+**Design notes carried into the code:** attempts keep NO foreign key to
+`practice_questions` (pre-002 attempts reference never-durable questions;
+an FK would need a lossy backfill — canonical join remains
+`(session_id, question_no)`); correct answers are never stored — they are
+derived from the immutable persisted operands; the legacy-abandon UPDATE
+in 002 runs after the ALTER that adds `abandoned_at` (an ordering bug the
+integration suite caught before it could ever reach staging).

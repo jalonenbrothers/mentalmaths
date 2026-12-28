@@ -71,6 +71,7 @@ if ($baseline !== null) {
     // baselines for later migrations.
     $expected = match (basename($baseline)) {
         '001_init.sql' => ['guest_profiles', 'practice_sessions', 'attempts'],
+        '002_durable_practice.sql' => ['practice_questions', 'practice_sessions'],
         default => [],
     };
     if ($expected === []) {

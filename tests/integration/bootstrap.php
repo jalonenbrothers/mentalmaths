@@ -22,6 +22,7 @@ declare(strict_types=1);
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 require __DIR__ . '/TestDatabaseGuard.php'; // test helper, not autoloaded
 require __DIR__ . '/TestConnection.php'; // test helper, not autoloaded
+require __DIR__ . '/TestSchema.php'; // test helper, not autoloaded
 require __DIR__ . '/HttpClient.php'; // test helper, not autoloaded
 
 $guard = App\Tests\Integration\TestDatabaseGuard::fromEnvironment(array_merge($_ENV, getenv() ?: []));
