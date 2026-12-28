@@ -89,7 +89,7 @@ final class ConcurrencyIntegrationTest extends TestCase
         $fromB = $repoB->answerQuestion($sessionId, $this->profileId, 1, 999);
         $outcomes = [$fromA['outcome'], $fromB['outcome']];
         sort($outcomes);
-        self::assertSame(['duplicate', 'scored'], $outcomes, 'exactly one connection scores; the other gets the duplicate outcome');
+        self::assertSame(['conflict', 'scored'], $outcomes, 'exactly one connection scores; the DIFFERENT losing submission is a conflict, not a duplicate');
         $scored = $fromA['outcome'] === 'scored' ? $fromA : $fromB;
         self::assertTrue($scored['correct'], 'the correct answer (42) must be the authoritative one');
         $stmt = $this->pdo->prepare('SELECT COUNT(*), COALESCE(SUM(is_correct),0) FROM attempts WHERE session_id = ?');
@@ -139,6 +139,54 @@ final class ConcurrencyIntegrationTest extends TestCase
         } finally {
             TestSchema::cleanupProfile($this->pdo, $stranger);
         }
+    }
+
+    public function testOverlappingAnswersSerializeOnTheSessionLock(): void
+    {
+        $repo = new MysqlDurablePracticeRepository($this->pdo);
+        $sessionId = bin2hex(random_bytes(16));
+        $repo->startRound($sessionId, $this->profileId, 'addition', 'starter', 10, new Problem(10, '+', 5));
+
+        // Connection B is MID-ANSWER: it holds the session-row lock with
+        // the attempt already written but NOT yet committed.
+        $b = $this->secondConnection();
+        $b->beginTransaction();
+        $lock = $b->prepare('SELECT * FROM practice_sessions WHERE id = ? FOR UPDATE');
+        $lock->execute([$sessionId]);
+        self::assertIsArray($lock->fetch(PDO::FETCH_ASSOC));
+        $b->prepare('INSERT INTO attempts (session_id, question_no, operator_symbol, left_operand, right_operand, submitted_answer, correct_answer, is_correct) VALUES (?, 1, ?, ?, ?, 15, 15, 1)')->execute([$sessionId, '+', 10, 5]);
+        $b->prepare('UPDATE practice_sessions SET correct_count = correct_count + 1, current_question_no = 1, last_activity_at = CURRENT_TIMESTAMP WHERE id = ?')->execute([$sessionId]);
+
+        // Connection A races in WHILE B is still in flight: it must block
+        // on the lock and fail fast (the losing request), never silently
+        // score or double-write.
+        $repoA = new MysqlDurablePracticeRepository($this->pdo);
+        try {
+            $repoA->answerQuestion($sessionId, $this->profileId, 1, 15);
+            self::fail('the overlapping answer must block on the session lock, not succeed concurrently');
+        } catch (\PDOException $e) {
+            self::assertStringContainsStringIgnoringCase('lock', $e->getMessage());
+        } finally {
+            $b->commit();
+        }
+
+        // B's committed state is intact and A's blocked attempt wrote nothing.
+        $stmt = $this->pdo->prepare('SELECT correct_count, current_question_no FROM practice_sessions WHERE id = ?');
+        $stmt->execute([$sessionId]);
+        [$correct, $current] = $stmt->fetch(PDO::FETCH_NUM);
+        self::assertSame(1, (int) $correct, 'exactly one score despite the overlap');
+        self::assertSame(1, (int) $current);
+        $stmt = $this->pdo->prepare('SELECT COUNT(*) FROM attempts WHERE session_id = ?');
+        $stmt->execute([$sessionId]);
+        self::assertSame(1, (int) $stmt->fetchColumn(), 'exactly one attempt row');
+
+        // A retry AFTER B commits recovers B's committed answer (duplicate),
+        // still without any write.
+        $r = $repoA->answerQuestion($sessionId, $this->profileId, 1, 15);
+        self::assertSame('duplicate', $r['outcome']);
+        $stmt = $this->pdo->prepare('SELECT COUNT(*) FROM attempts WHERE session_id = ?');
+        $stmt->execute([$sessionId]);
+        self::assertSame(1, (int) $stmt->fetchColumn());
     }
 
     private function countAttempts(string $sessionId): int

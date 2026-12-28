@@ -48,6 +48,17 @@ ALTER TABLE practice_sessions
 -- * idx_profile_active serves the GET-state lookup (profile + status);
 --   the existing idx_profile_finished and the attempts unique key are kept.
 
+-- RELEASE COORDINATION (B + C): the legacy-abandon UPDATE above runs
+-- once, at migration time. Between deploying this migration (PR B) and
+-- the new service (PR C), the OLD service can still create non-durable
+-- 'active' rounds (no practice_questions rows). Deploy B and C together,
+-- or reconcile interim rows at cutover before switching the service:
+--   UPDATE practice_sessions SET status='abandoned', abandoned_at=CURRENT_TIMESTAMP
+--    WHERE status='active'
+--      AND id NOT IN (SELECT session_id FROM practice_questions);
+-- (the PR C service also refuses to resume rounds without durable
+-- questions, as a second line of defence).
+
 -- Legacy active rounds: explicitly abandoned, never fabricated into
 -- durable questions, never resumable. Runs after the ALTER because it
 -- writes the abandoned_at column that ALTER adds.

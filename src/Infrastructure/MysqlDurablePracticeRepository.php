@@ -77,45 +77,83 @@ final class MysqlDurablePracticeRepository implements DurablePracticeRepository
 
     public function question(string $sessionId, int $questionNo): ?Problem
     {
-        $stmt = $this->pdo->prepare('SELECT left_operand, operator_symbol, right_operand FROM practice_questions WHERE session_id = ? AND question_no = ?');
-        $stmt->execute([$sessionId, $questionNo]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        return $row === false ? null : Problem::fromArray([
-            'left' => (int) $row['left_operand'],
-            'operator' => (string) $row['operator_symbol'],
-            'right' => (int) $row['right_operand'],
-        ]);
+        $q = $this->questionWithIdentity($sessionId, $questionNo);
+        return $q === null ? null : $q['problem'];
     }
 
-    public function answerQuestion(string $sessionId, int $profileId, int $questionNo, int $submitted): array
+    public function questionWithIdentity(string $sessionId, int $questionNo): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT question_id, left_operand, operator_symbol, right_operand FROM practice_questions WHERE session_id = ? AND question_no = ?');
+        $stmt->execute([$sessionId, $questionNo]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+        return [
+            'question_id' => (string) $row['question_id'],
+            'question_no' => $questionNo,
+            'problem' => Problem::fromArray([
+                'left' => (int) $row['left_operand'],
+                'operator' => (string) $row['operator_symbol'],
+                'right' => (int) $row['right_operand'],
+            ]),
+        ];
+    }
+
+    public function answerQuestion(string $sessionId, int $profileId, int $questionNo, int $submitted, ?string $questionId = null): array
     {
         $this->pdo->beginTransaction();
         try {
             $stmt = $this->pdo->prepare('SELECT * FROM practice_sessions WHERE id = ? FOR UPDATE');
             $stmt->execute([$sessionId]);
             $round = $stmt->fetch(PDO::FETCH_ASSOC);
-            if ($round === false
-                || (int) $round['profile_id'] !== $profileId
-                || $round['status'] !== 'active'
-                || (int) $round['current_question_no'] !== $questionNo) {
+            if ($round === false || (int) $round['profile_id'] !== $profileId) {
                 $this->pdo->commit();
                 return ['outcome' => self::ANSWER_STALE, 'problem' => null, 'correct' => null];
             }
-            $problem = $this->question($sessionId, $questionNo);
-            if ($problem === null) {
+
+            // Identity check under the same lock: PR C requires the exact
+            // persisted question identity on every mutation.
+            $stored = $this->questionWithIdentity($sessionId, $questionNo);
+            if ($stored === null) {
                 $this->pdo->commit();
                 return ['outcome' => self::ANSWER_STALE, 'problem' => null, 'correct' => null];
             }
+            if ($questionId !== null && !hash_equals($stored['question_id'], $questionId)) {
+                $this->pdo->commit();
+                return ['outcome' => self::ANSWER_STALE, 'problem' => null, 'correct' => null];
+            }
+            $problem = $stored['problem'];
             $correct = $problem->answer() === $submitted;
 
-            // Exactly-once: the attempts unique key (session_id, question_no)
-            // plus this explicit check make a duplicate a no-op read.
-            $existing = $this->pdo->prepare('SELECT is_correct FROM attempts WHERE session_id = ? AND question_no = ?');
-            $existing->execute([$sessionId, $questionNo]);
-            $already = $existing->fetchColumn();
-            if ($already !== false) {
+            $isActive = $round['status'] === 'active' && (int) $round['current_question_no'] === $questionNo;
+            // Completed-round final-answer replay: a lost final response is
+            // recoverable when the submitted answer matches the committed
+            // one — identical feedback, zero writes.
+            $isFinalReplay = $round['status'] === 'completed'
+                && (int) $round['current_question_no'] === $questionNo
+                && (int) $round['total_questions'] === $questionNo;
+            if (!$isActive && !$isFinalReplay) {
                 $this->pdo->commit();
-                return ['outcome' => self::ANSWER_DUPLICATE, 'problem' => $problem, 'correct' => (bool) $already];
+                return ['outcome' => self::ANSWER_STALE, 'problem' => null, 'correct' => null];
+            }
+
+            // Exactly-once: the attempts unique key (session_id, question_no)
+            // plus this explicit check make retries no-op reads. An IDENTICAL
+            // submission recovers the committed feedback (duplicate); a
+            // DIFFERENT submission is a conflict — the original attempt and
+            // score always stay authoritative.
+            $existing = $this->pdo->prepare('SELECT is_correct, submitted_answer FROM attempts WHERE session_id = ? AND question_no = ?');
+            $existing->execute([$sessionId, $questionNo]);
+            $attempt = $existing->fetch(PDO::FETCH_ASSOC);
+            if ($attempt !== false) {
+                $this->pdo->commit();
+                $same = (int) $attempt['submitted_answer'] === $submitted;
+                return [
+                    'outcome' => $same ? self::ANSWER_DUPLICATE : self::ANSWER_CONFLICT,
+                    'problem' => $problem,
+                    'correct' => (bool) $attempt['is_correct'],
+                ];
             }
 
             $final = $questionNo === (int) $round['total_questions'];
@@ -131,8 +169,19 @@ final class MysqlDurablePracticeRepository implements DurablePracticeRepository
         }
     }
 
-    public function ensureQuestion(string $sessionId, int $profileId, int $questionNo, Problem $generated): ?Problem
+    public function ensureQuestion(string $sessionId, int $profileId, int $questionNo, Problem $generated, ?string $questionId = null): ?Problem
     {
+        // $questionId, when provided, identifies the question the caller is
+        // coming FROM (the answered one at questionNo-1, per the handoff's
+        // `next {question_id}` contract). Identities are immutable, so this
+        // read needs no lock; the positional/answered checks below run under
+        // the session-row lock.
+        if ($questionId !== null) {
+            $from = $this->questionWithIdentity($sessionId, $questionNo - 1);
+            if ($from === null || !hash_equals($from['question_id'], $questionId)) {
+                return null;
+            }
+        }
         $this->pdo->beginTransaction();
         try {
             $stmt = $this->pdo->prepare('SELECT * FROM practice_sessions WHERE id = ? FOR UPDATE');

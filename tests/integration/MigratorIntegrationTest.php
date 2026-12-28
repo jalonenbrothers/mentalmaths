@@ -102,6 +102,43 @@ THIS IS NOT VALID SQL;');
         self::assertSame([], Migrator::inProgress($this->pdo));
     }
 
+    public function testAppliedLedgerRowIsWrittenBeforeBarrierRemoval(): void
+    {
+        // A hard kill between the applied insert and the barrier delete
+        // leaves BOTH rows. That migration is provably complete: --repair
+        // auto-reconciles it without operator reconciliation, and a
+        // follow-up run proceeds normally.
+        $good = $this->scratchFile('900_ordered.sql', 'CREATE TABLE mm_migrator_scratch (id INT)');
+        Migrator::applyFiles($this->pdo, [$good]);
+        // Simulate the crash window: a barrier left next to the applied
+        // row (applied row written FIRST, barrier deleted after — the
+        // ordering fix). This is provably complete and must NOT block.
+        $this->pdo->exec("INSERT INTO schema_migrations (name, checksum) VALUES ('IN_PROGRESS::900_ordered.sql', '" . hash('sha256', 'crash-window') . "')");
+        self::assertSame([], Migrator::inProgress($this->pdo), 'a barrier with an applied row is auto-reconciled, not reported as interrupted');
+        self::assertSame([], Migrator::applyFiles($this->pdo, []), 'runs proceed without --repair for provably-complete barriers');
+        self::assertContains('900_ordered.sql', Migrator::applied($this->pdo), 'the applied row survives');
+        Migrator::clearFailures($this->pdo);
+        self::assertSame([], Migrator::inProgress($this->pdo));
+    }
+
+    public function testInterruptedBarrierWithoutAppliedRowIsKept(): void
+    {
+        // A barrier WITHOUT an applied row marks a genuinely interrupted
+        // migration: it blocks all runs...
+        $this->pdo->exec("INSERT INTO schema_migrations (name, checksum) VALUES ('IN_PROGRESS::900_interrupted.sql', '" . hash('sha256', 'interrupted') . "')");
+        self::assertSame(['900_interrupted.sql'], Migrator::inProgress($this->pdo));
+        try {
+            Migrator::applyFiles($this->pdo, []);
+            self::fail('an ambiguous barrier must block runs');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('--repair', $e->getMessage());
+        }
+        // ...until the operator reconciles and explicitly repairs.
+        Migrator::clearFailures($this->pdo);
+        self::assertSame([], Migrator::inProgress($this->pdo));
+        self::assertSame([], Migrator::applyFiles($this->pdo, []));
+    }
+
     public function testBaselineRecordingRequiresDeliberateMarker(): void
     {
         $file = $this->scratchDir . '/001_init.sql';

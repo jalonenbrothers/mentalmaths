@@ -80,10 +80,11 @@ final class DurableRoundIntegrationTest extends TestCase
         $r2 = $this->repo->answerQuestion($this->sessionId, $this->profileId, 1, $problem->answer());
         self::assertSame('duplicate', $r2['outcome']);
         self::assertTrue($r2['correct']);
-        // A DIFFERENT answer for an answered question is also rejected;
-        // the original attempt stays authoritative.
+        // A DIFFERENT answer for an answered question is a CONFLICT —
+        // distinct from the identical-retry recovery — and the original
+        // attempt and score stay authoritative (zero writes).
         $r3 = $this->repo->answerQuestion($this->sessionId, $this->profileId, 1, $problem->answer() + 5);
-        self::assertSame('duplicate', $r3['outcome']);
+        self::assertSame('conflict', $r3['outcome']);
         self::assertTrue($r3['correct']);
         self::assertSame(1, $this->countAttempts());
         self::assertSame(1, (int) $this->fetchSession($this->sessionId)['correct_count']);
@@ -162,9 +163,10 @@ final class DurableRoundIntegrationTest extends TestCase
         self::assertNotNull($round);
         self::assertSame($correct, (int) $round['correct_count']);
         self::assertCount(10, $round['attempts']);
-        // Final-answer retry returns identical completed results.
-        $r = $this->repo->answerQuestion($this->sessionId, $this->profileId, 10, $this->questions[10]->answer());
-        self::assertSame('stale', $r['outcome'], 'the completed round no longer accepts answers — completed results are read-only');
+        // A CHANGED answer on the completed final question is rejected;
+        // the identical replay is covered by testFinalAnswerReplayAfterCompletion.
+        $r = $this->repo->answerQuestion($this->sessionId, $this->profileId, 10, 12345);
+        self::assertSame('conflict', $r['outcome']);
         $stats = $this->repo->stats($this->profileId);
         self::assertSame(1, $stats['sessions']);
         self::assertSame($correct, $stats['correct']);
@@ -172,6 +174,45 @@ final class DurableRoundIntegrationTest extends TestCase
         // Abandoned rounds never count toward stats.
         $this->repo->startRound(bin2hex(random_bytes(16)), $this->profileId, 'addition', 'starter', 10, $this->questions[1]);
         self::assertSame(1, $this->repo->stats($this->profileId)['sessions']);
+    }
+
+    public function testQuestionIdentityIsExposedAndEnforced(): void
+    {
+        $this->repo->startRound($this->sessionId, $this->profileId, 'addition', 'starter', 10, $this->questions[1]);
+        $stored = $this->repo->questionWithIdentity($this->sessionId, 1);
+        self::assertNotNull($stored);
+        self::assertMatchesRegularExpression('/^[a-f0-9]{32}$/D', $stored['question_id']);
+        self::assertSame($this->questions[1]->answer(), $stored['problem']->answer());
+
+        // Correct identity: the mutation proceeds.
+        $r = $this->repo->answerQuestion($this->sessionId, $this->profileId, 1, $this->questions[1]->answer(), $stored['question_id']);
+        self::assertSame('scored', $r['outcome']);
+
+        // Wrong/foreign identity: rejected as stale even for the right
+        // position — this is what lets PR C require exact identity.
+        $this->repo->ensureQuestion($this->sessionId, $this->profileId, 2, $this->questions[2], $stored['question_id']);
+        $foreign = $this->repo->questionWithIdentity($this->sessionId, 1)['question_id'];
+        $r2 = $this->repo->answerQuestion($this->sessionId, $this->profileId, 1, 1, $foreign . 'ff');
+        self::assertSame('stale', $r2['outcome']);
+    }
+
+    public function testFinalAnswerReplayAfterCompletion(): void
+    {
+        $this->playFullRound();
+        // The completed round is closed for NEW answers...
+        $fresh = $this->repo->answerQuestion($this->sessionId, $this->profileId, 10, 999);
+        self::assertSame('conflict', $fresh['outcome'], 'a changed final answer is rejected');
+        // ...but a replay of the IDENTICAL final answer recovers the
+        // committed feedback with zero writes (lost-response recovery).
+        $identity = $this->repo->questionWithIdentity($this->sessionId, 10);
+        $replay = $this->repo->answerQuestion($this->sessionId, $this->profileId, 10, $this->questions[10]->answer(), $identity['question_id']);
+        self::assertSame('duplicate', $replay['outcome']);
+        self::assertTrue($replay['correct']);
+        // Still exactly ten attempts — replays wrote nothing.
+        self::assertSame(10, $this->countAttempts());
+        // The recovered completed result is stable across repeats.
+        $replay2 = $this->repo->answerQuestion($this->sessionId, $this->profileId, 10, $this->questions[10]->answer());
+        self::assertSame('duplicate', $replay2['outcome']);
     }
 
     public function testUnansweredQuestionNeverExposesItsAnswer(): void
@@ -183,6 +224,17 @@ final class DurableRoundIntegrationTest extends TestCase
         $r = $this->repo->answerQuestion($this->sessionId, $this->profileId, 2, 0); // wrong position
         self::assertSame('stale', $r['outcome']);
         self::assertNull($r['problem']);
+    }
+
+    private function playFullRound(): void
+    {
+        $this->repo->startRound($this->sessionId, $this->profileId, 'addition', 'starter', 10, $this->questions[1]);
+        for ($i = 1; $i <= 10; $i++) {
+            $this->repo->answerQuestion($this->sessionId, $this->profileId, $i, $this->questions[$i]->answer());
+            if ($i < 10) {
+                $this->repo->ensureQuestion($this->sessionId, $this->profileId, $i + 1, $this->questions[$i + 1]);
+            }
+        }
     }
 
     private function fetchSession(string $id): array
