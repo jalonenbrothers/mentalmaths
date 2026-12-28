@@ -78,3 +78,28 @@ container and 21/21 acceptance against the dev Apache.
   host instead of the container (`xargs: php: No such file or directory`,
   exit 127, zero tests). CI missed it (workflows call composer/phpunit
   directly). Repaired and verified.
+
+## M2.2 staging sign-off evidence — https://mentalmaths.earth-turtle.com (2026-12-28, Stream A complete)
++
++Main auto-deploys to staging (main @ `6b8f5d68` per issue #7; verified PHP
++8.4.29 via response headers). DB connectivity fixed by the owner
++(config.local.php credentials + localhost grant).
++
++| Stream A check | Result |
++| --- | --- |
++| `GET /health.php` | `{"status":"ok"}` |
++| `bash scripts/smoke.sh https://mentalmaths.earth-turtle.com` | **all PASS** (403s, 405, 419, 422) |
++| `python3 scripts/staging-acceptance.py https://mentalmaths.earth-turtle.com` | **21 passed, 0 failed**: full round w/ wrong answers + feedback, reload/resume, session-loss resume (guest cookie only), two-tab single round/no double score/stale 409, no question:null |
++| Browser QA (keyboard-only, live site, after JS challenge) | keyboard radio select → round start → wrong answer → feedback with explanation → Back shows Resume card → full reload keeps it → Resume returns to same answered question → Next → Q2; state API `{n:2, correct:1}` consistent |
++| Sensitive paths from live origin | `src/bootstrap.php` 403, `.env` 403, `composer.dev.json` 403 |
++| Migrations | Durable rounds work over HTTP (practice_questions/persistent identities exercised by the 21 checks) — 002 is applied. Owner to confirm `php bin/migrate.php --status` via SSH for the ledger record |
++| Known friction (not a defect) | Hostinger serves a JS browser challenge to new headless sessions; plain HTTP clients (curl/acceptance script) are unaffected |
++
++**Defects found: none.** Acceptance script creates disposable anonymous
++guests/rounds as documented; no existing data touched; no destructive
++suite run against hosting. Owner sign-off pending the SSH `--status`
++confirmation; all testable-from-outside items pass.
++
++*Historical note: the previous "503/state 500" section recorded the
++pre-configuration state and is superseded by the above re-test.*
+
