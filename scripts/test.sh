@@ -20,7 +20,7 @@ docker compose exec -T -e MM_ALLOW_TEST_DB_RESET=1 -e APP_ENV=testing \
   -e DB_TEST_NAME=mental_maths_test \
   web sh -ec '
   # Dev-only Composer bootstrap: the deliberately renamed manifest avoids
-  # Hostinger's automatic Composer install on Git deployment.
+  # the automatic Hostinger Composer install on Git deployment.
   if [ ! -x vendor/bin/phpunit ]; then
     COMPOSER=composer.dev.json composer install --no-interaction --no-progress
   fi

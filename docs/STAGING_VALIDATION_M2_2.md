@@ -35,3 +35,46 @@ by the staging owner against the real host.
 6. Record the deployment commit, migration status and test evidence
    here. **Never run the destructive PHPUnit integration suite against
    staging.**
+
+## Staging environment live check — https://mentalmaths.earth-turtle.com (2026-12-28, main @ 2bf8e95)
+
+Staging auto-deploys from main. Non-destructive checks from this machine:
+
+| Check | Result |
+| --- | --- |
+| Static + security layer | **PASS** — src/env/git/sql/migrate all 403, answer-via-GET 405, missing-CSRF 419; home page renders, CSRF token issues; PHP 8.4.29 (x-powered-by) |
+| `GET /health.php` | **`{"status":"unavailable"}`** — the database layer is not configured on staging |
+| DB-touching endpoints | **FAIL** — `GET state` 500, `POST start` 500, invalid-skill 500 (validation happens after the stats query) |
+| `staging-acceptance.py` | Not runnable yet — blocked by the DB layer (start → 500) |
+
+**Diagnosis:** deployment and .htaccess boundary are correct; staging lacks
+the private `config.local.php` with the Hostinger database credentials and
+the applied migrations (the review's step 4, owner-side). No application
+defect is indicated — the same code passes 62/244 + 10 native in the dev
+container and 21/21 acceptance against the dev Apache.
+
+**Owner checklist to unblock staging validation:**
+1. hPanel → create the MySQL database + user; grant to the staging dir.
+2. Create the private, git-ignored `config.local.php` (see
+   `config.local.example.php`) with those credentials.
+3. Apply migrations with a compatible CLI PHP:
+   `php bin/migrate.php --status` then `php bin/migrate.php`
+   (PHP 8.4 CLI; pdo_mysql enabled).
+4. Check for leftover `composer.json`/`composer.lock` from earlier
+   deploys (Hostinger Git deploys replace files without deleting
+   removed ones) and delete them.
+5. `curl https://mentalmaths.earth-turtle.com/health.php` → `{"status":"ok"}`
+6. `bash scripts/smoke.sh https://mentalmaths.earth-turtle.com` and
+   `python3 scripts/staging-acceptance.py https://mentalmaths.earth-turtle.com`
+   (21 checks, non-destructive) + one visual browser pass.
+
+## PR #5 dev-environment check (owner request, 2026-12-28)
+
+- **App: no regression.** 62 PHPUnit tests / 244 assertions + 10 native +
+  lint green in the dev container; 21/21 dev acceptance.
+- **One defect found and fixed (PR #6):** PR #5 reworded a comment inside
+  `scripts/test.sh`'s single-quoted `sh -ec` block to "Hostinger's" — the
+  apostrophe terminated the string, so the test commands executed on the
+  host instead of the container (`xargs: php: No such file or directory`,
+  exit 127, zero tests). CI missed it (workflows call composer/phpunit
+  directly). Repaired and verified.
