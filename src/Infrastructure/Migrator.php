@@ -82,6 +82,31 @@ final class Migrator
         return array_map(static fn (string $n): string => substr($n, strlen(self::FAILED_PREFIX)), $rows);
     }
 
+    /**
+     * Interrupted migrations that still need reconciliation: IN_PROGRESS
+     * barriers WITHOUT an applied ledger row. A barrier next to an
+     * applied row is provably complete (the applied row is inserted
+     * BEFORE the barrier is removed) and is auto-reconciled: callers
+     * treat it as applied, silently, with no operator action needed.
+     *
+     * @return list<string> names of ambiguous barriers
+     */
+    public static function inProgress(PDO $pdo): array
+    {
+        self::ensureLedger($pdo);
+        $stmt = $pdo->prepare('SELECT name FROM schema_migrations WHERE name LIKE ?');
+        $stmt->execute([self::IN_PROGRESS_PREFIX . '%']);
+        $applied = array_fill_keys(self::applied($pdo), true);
+        $ambiguous = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $row) {
+            $base = substr((string) $row, strlen(self::IN_PROGRESS_PREFIX));
+            if (!isset($applied[$base])) {
+                $ambiguous[] = $base;
+            }
+        }
+        return $ambiguous;
+    }
+
     /** Refuse to continue while failure or in-progress markers exist. */
     public static function assertNoFailures(PDO $pdo): void
     {
@@ -103,7 +128,12 @@ final class Migrator
         }
     }
 
-    /** Clear all barrier markers after manual reconciliation (operator action). */
+    /**
+     * --repair: after the OPERATOR has manually reconciled the partial
+     * schema, clear every barrier and failure marker. (Provably-complete
+     * barriers were already auto-reconciled by inProgress() filtering;
+     * ambiguous ones require exactly this operator action.)
+     */
     public static function clearFailures(PDO $pdo): void
     {
         self::ensureLedger($pdo);
@@ -111,15 +141,7 @@ final class Migrator
         $stmt->execute([self::FAILED_PREFIX . '%', self::IN_PROGRESS_PREFIX . '%']);
     }
 
-    /** @return list<string> names with an IN_PROGRESS:: barrier marker */
-    public static function inProgress(PDO $pdo): array
-    {
-        self::ensureLedger($pdo);
-        $stmt = $pdo->prepare('SELECT name FROM schema_migrations WHERE name LIKE ?');
-        $stmt->execute([self::IN_PROGRESS_PREFIX . '%']);
-        $rows = $stmt->fetchAll(PDO::FETCH_COLUMN);
-        return array_map(static fn (string $n): string => substr($n, strlen(self::IN_PROGRESS_PREFIX)), $rows);
-    }
+    
 
     /**
      * Apply pending migration files in order. On failure, records a
@@ -139,9 +161,11 @@ final class Migrator
                 throw new RuntimeException("Cannot read migration {$name}");
             }
             $checksum = hash('sha256', $sql);
-            // Pre-execution barrier: a hard kill or connection loss after
-            // DDL but before the applied-row insert leaves THIS marker
-            // behind, and every later run refuses until --repair.
+            // Pre-execution barrier: written BEFORE any statement runs.
+            // Ordering on success matters: the APPLIED row is inserted
+            // FIRST and the barrier deleted AFTER — so a hard kill between
+            // the two leaves a barrier for a provably-complete migration,
+            // which --repair auto-reconciles (see clearFailures()).
             $barrier = $pdo->prepare('REPLACE INTO schema_migrations (name, checksum) VALUES (?, ?)');
             $barrier->execute([self::IN_PROGRESS_PREFIX . $name, $checksum]);
             // No transaction wrapper: MySQL DDL auto-commits and this
@@ -150,10 +174,10 @@ final class Migrator
                 foreach (self::statements($sql) as $statement) {
                     $pdo->exec($statement);
                 }
-                $clear = $pdo->prepare('DELETE FROM schema_migrations WHERE name = ?');
-                $clear->execute([self::IN_PROGRESS_PREFIX . $name]);
                 $stmt = $pdo->prepare('INSERT INTO schema_migrations (name, checksum) VALUES (?, ?)');
                 $stmt->execute([$name, $checksum]);
+                $clear = $pdo->prepare('DELETE FROM schema_migrations WHERE name = ?');
+                $clear->execute([self::IN_PROGRESS_PREFIX . $name]);
                 $done[] = $name;
             } catch (\Throwable $e) {
                 $marker = $pdo->prepare('REPLACE INTO schema_migrations (name, checksum) VALUES (?, ?)');
