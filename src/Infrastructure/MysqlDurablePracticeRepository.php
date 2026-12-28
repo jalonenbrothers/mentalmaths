@@ -28,6 +28,27 @@ final class MysqlDurablePracticeRepository implements DurablePracticeRepository
         // here is DML and genuinely transactional.
     }
 
+    public function abandonRound(string $sessionId, int $profileId): bool
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $stmt = $this->pdo->prepare('SELECT * FROM practice_sessions WHERE id = ? FOR UPDATE');
+            $stmt->execute([$sessionId]);
+            $round = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($round === false || (int) $round['profile_id'] !== $profileId || $round['status'] !== 'active') {
+                $this->pdo->commit();
+                return false;
+            }
+            $update = $this->pdo->prepare("UPDATE practice_sessions SET status = 'abandoned', abandoned_at = CURRENT_TIMESTAMP WHERE id = ?");
+            $update->execute([$sessionId]);
+            $this->pdo->commit();
+            return true;
+        } catch (Throwable $e) {
+            $this->rollback();
+            throw $e;
+        }
+    }
+
     public function startRound(string $sessionId, int $profileId, string $skill, string $difficulty, int $total, Problem $firstQuestion): void
     {
         $this->pdo->beginTransaction();
@@ -97,6 +118,25 @@ final class MysqlDurablePracticeRepository implements DurablePracticeRepository
                 'operator' => (string) $row['operator_symbol'],
                 'right' => (int) $row['right_operand'],
             ]),
+        ];
+    }
+
+    public function questionNoFor(string $sessionId, string $questionId): ?int
+    {
+        $stmt = $this->pdo->prepare('SELECT question_no FROM practice_questions WHERE session_id = ? AND question_id = ?');
+        $stmt->execute([$sessionId, $questionId]);
+        $no = $stmt->fetchColumn();
+        return $no === false ? null : (int) $no;
+    }
+
+    public function attemptFor(string $sessionId, int $questionNo): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT submitted_answer, is_correct FROM attempts WHERE session_id = ? AND question_no = ?');
+        $stmt->execute([$sessionId, $questionNo]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : [
+            'submitted_answer' => (int) $row['submitted_answer'],
+            'is_correct' => (bool) $row['is_correct'],
         ];
     }
 

@@ -125,7 +125,7 @@ root `.htaccess` doing all routing and hardening:
 
 ## MVP limits and known considerations
 
-The active question lives in the PHP server session. Closing the browser may end the active round, but **finished results remain** against the 90-day anonymous guest cookie. Clearing cookies, switching browser/device or private browsing creates a separate identity; there is no account or recovery yet. A new round replaces the unfinished one in the current session. Offline mode is not included. Automated coverage: native unit tests plus a MariaDB + HTTP integration suite (M2.1) and an Apache/mod_php smoke job in CI; in-browser accessibility verification is still pending. The current guest cookie expiry does not itself delete database records; add retention/purge before deployment.
+Since M2.2 the active question lives in the **database**: the PHP session carries only CSRF/security state, so closing the tab, losing the session or reloading resumes the exact in-progress round as long as the 90-day anonymous guest cookie remains. Clearing cookies, switching browser/device or private browsing creates a separate identity; there is no account or cross-device recovery yet. Starting a new round explicitly abandons an unfinished one (with a confirmation in the UI); navigating home never does. Offline mode is not included. Automated coverage: native unit tests plus a MariaDB + HTTP integration suite (M2.1) and an Apache/mod_php smoke job in CI; in-browser accessibility verification is still pending. The current guest cookie expiry does not itself delete database records; add retention/purge before deployment.
 
 The first build deliberately avoids scoring pressure and competition. Accuracy is displayed for finished sessions only. This version is a local-development MVP, **not a child-privacy-compliant public production service by itself**.
 ---
@@ -173,18 +173,41 @@ The first build deliberately avoids scoring pressure and competition. Accuracy i
 
 ### What the integration suite covers
 
-Database level (`DatabaseRoundIntegrationTest`): full start→answer→next
-→complete lifecycle persistence; **wrong-first-answer persistence
-(regression for the MYSQL_ATTR_FOUND_ROWS fix)**; double submission
-rejected and scored once; the `(session_id, question_no)` unique
-constraint enforced at SQL level; stats accuracy; session loss drops the
-active game but keeps database stats.
+Database level (`DurableRoundIntegrationTest`, `ConcurrencyIntegrationTest`,
+`MigrationUpgradeTest`): full durable lifecycle; exactly-once answers with
+duplicate/conflict/stale outcomes; idempotent `next`; **wrong-first-answer
+persistence (regression for the MYSQL_ATTR_FOUND_ROWS fix)**; the
+`(session_id, question_no)` unique constraint at SQL level; session-row
+and guest-row `FOR UPDATE` locking, including a genuinely overlapping
+two-connection answer race; guest isolation; **tested upgrade from the
+M2.1 schema** (completed history preserved, legacy active rounds
+explicitly abandoned, no fabricated questions).
 
 HTTP level (`HttpApiTest`): the same lifecycle over HTTP; **CSRF failure
 returns 419, never 500 (regression for the status-line fix)**; invalid
-JSON body → 400; wrong method → 405; unsupported skill → 422; duplicate
-answer → 409 with no score inflation; cross-browser guest isolation;
-session loss over HTTP.
+JSON body → 400; wrong method → 405; unsupported skill → 422; **missing
+question identity → 422**; identical answer retry → **200 with the
+original feedback**; changed answer → **409**; duplicate `next` → the
+same persisted question (200); `next` before answering → 409; **PHP
+session loss with the guest cookie retained → exact resume of position,
+feedback and question identity, continued with a fresh CSRF token**; two
+tabs sharing a guest (different sessions) → one round, no double score,
+stale tab → 409; completed results recoverable until a new round;
+cross-browser isolation; **no correct-answer leakage before submission**.
+
+### M2.2 durable rounds — behaviour notes
+
+- The database is authoritative for the current question, answer and
+  progress; the PHP session carries CSRF/security only.
+- `answer`/`next` REQUIRE `question_id` (the opaque identity returned in
+  every question object). A delayed tab or a retried submission can
+  never be graded against a newer question.
+- Identical retries recover the committed feedback (HTTP 200); changed
+  answers and stale submissions are HTTP 409 — the original attempt and
+  score always stay authoritative; `next` is idempotent.
+- The home screen shows a **Resume** card for an active round and never
+  silently abandons it; starting a new round asks for confirmation.
+- Completed results stay recoverable (same guest) until a new round.
 
 ## Staging deployment (shared hosting, git-push)
 
@@ -210,6 +233,22 @@ MVP apps — with the application still living safely inside `public/`:
 - CI (GitHub Actions) runs the same suites: lint + native unit tests, and
   an integration job with a real MariaDB service, migrations, and the
   full PHPUnit suite — a green CI run is the pre-deploy gate.
+
+### Safe staging cutover procedure (B + C together)
+
+1. Back up the database; record baseline completed-round and attempt counts.
+2. Deploy the updated code (migration 002 + the durable service together).
+3. Run `php bin/migrate.php --status` on the host CLI — if `002_durable_practice.sql`
+   is pending, apply it in a maintenance window (`php bin/migrate.php`).
+   Pre-ledger schemas: back up, compare, then
+   `MM_ALLOW_BASELINE_RECORD=1 php bin/migrate.php --record-baseline=001_init.sql`.
+4. If the OLD service ran at any point after 002 was applied, retire the
+   interim non-durable active rounds it created:
+   `UPDATE practice_sessions SET status='abandoned', abandoned_at=CURRENT_TIMESTAMP WHERE status='active' AND id NOT IN (SELECT session_id FROM practice_questions);`
+   (The new service also self-heals: it retires any non-durable active
+   round it encounters, preserving history — this UPDATE is belt and braces.)
+5. `bash scripts/smoke.sh https://<host>` and one manual interrupt/resume
+   browser pass. Never run the PHPUnit integration suite against staging.
 
 ## Notes from integration testing
 
