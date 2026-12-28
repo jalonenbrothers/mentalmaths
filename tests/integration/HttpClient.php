@@ -12,6 +12,12 @@ final class HttpClient
 {
     private string $cookieJar;
 
+    /** Path of the cookie jar (for asserting cookie attributes). */
+    public function cookieJarPath(): string
+    {
+        return $this->cookieJar;
+    }
+
     public function __construct()
     {
         $this->cookieJar = sys_get_temp_dir() . '/mm-test-' . bin2hex(random_bytes(8)) . '.cookies';

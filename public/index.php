@@ -81,6 +81,14 @@ $csrf = htmlspecialchars($_SESSION['csrf'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'
             <p class="form-note">✧ You can stop any time. You are in charge.</p>
           </form>
         </div>
+
+        <div class="setup-card" style="margin-top: 1rem;">
+          <span class="card-step">YOUR DATA</span>
+          <h2 style="font-size: 1.05rem;">Your practice lives only on this device</h2>
+          <p class="muted">We keep your practice records without your name, so they stay private. Want a clean slate? You can wipe them at any time.</p>
+          <button type="button" id="reset-progress" class="button button-secondary">Reset my progress</button>
+          <p class="form-note" id="reset-note" hidden>✧ All done — your progress has been wiped. You are starting fresh!</p>
+        </div>
       </section>
 
       <section id="view-practice" class="practice-view" hidden aria-labelledby="practice-title">
