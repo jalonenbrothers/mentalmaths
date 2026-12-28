@@ -8,6 +8,11 @@
 # This is the Apache/mod_php-specific regression the PHPUnit suite
 # cannot provide: php -S handles 419 fine, mod_php did not (see README,
 # "Notes from integration testing"). Exits nonzero on any failure.
+#
+# Known, accepted side effect: the 'state' and invalid-skill probes open
+# sessions and may create disposable guest_profiles rows (anonymous,
+# no personal data). On staging, treat those rows as harmless smoke
+# artifacts — or prune them with the retention job when it exists.
 set -euo pipefail
 
 BASE="${1:?Usage: bash scripts/smoke.sh <base-url>}"

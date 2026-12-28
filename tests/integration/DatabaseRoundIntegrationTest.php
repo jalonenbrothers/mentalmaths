@@ -3,7 +3,6 @@ declare(strict_types=1);
 
 namespace App\Tests\Integration;
 
-use App\Infrastructure\Database;
 use App\Infrastructure\GuestIdentity;
 use App\Infrastructure\MysqlPracticeRepository;
 use App\Math\Problem;
@@ -22,7 +21,9 @@ final class DatabaseRoundIntegrationTest extends TestCase
         // isolates every test's guest profile (stats assertions would
         // otherwise see rows from earlier tests in the same process).
         $_COOKIE['mm_guest'] = bin2hex(random_bytes(32));
-        $this->pdo = Database::connect(require dirname(__DIR__, 2) . '/src/bootstrap.php');
+        // One explicit, verified, test-only connection — a local
+        // config.local.php can never redirect these tests.
+        $this->pdo = TestConnection::pdo();
     }
 
     private function service(array &$session = null): PracticeService

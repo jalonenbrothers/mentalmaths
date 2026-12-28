@@ -3,7 +3,6 @@ declare(strict_types=1);
 
 namespace App\Tests\Integration;
 
-use App\Infrastructure\Database;
 use App\Infrastructure\Migrator;
 use PDO;
 use PHPUnit\Framework\TestCase;
@@ -21,13 +20,7 @@ final class MigratorIntegrationTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->pdo = Database::connect([
-            'DB_HOST' => getenv('DB_HOST') ?: '127.0.0.1',
-            'DB_PORT' => getenv('DB_PORT') ?: '3306',
-            'DB_NAME' => getenv('DB_TEST_NAME'),
-            'DB_USER' => getenv('DB_USER') ?: 'maths_app',
-            'DB_PASSWORD' => getenv('DB_PASSWORD') ?: '',
-        ]);
+        $this->pdo = TestConnection::pdo();
         $this->scratchDir = sys_get_temp_dir() . '/mm-migrator-' . getmypid();
         @mkdir($this->scratchDir);
         $this->pdo->exec('DROP TABLE IF EXISTS mm_migrator_scratch');
@@ -41,9 +34,10 @@ final class MigratorIntegrationTest extends TestCase
         }
         @rmdir($this->scratchDir);
         // Remove any ledger rows our scratch files left behind.
-        $stmt = $this->pdo->prepare("DELETE FROM schema_migrations WHERE name LIKE ?");
-        $stmt->execute(['900_%']);
-        $stmt->execute(['FAILED::900_%']);
+        foreach (['900_%', 'FAILED::900_%', 'IN_PROGRESS::900_%'] as $pattern) {
+            $stmt = $this->pdo->prepare('DELETE FROM schema_migrations WHERE name LIKE ?');
+            $stmt->execute([$pattern]);
+        }
     }
 
     private function scratchFile(string $name, string $sql): string
@@ -87,6 +81,9 @@ THIS IS NOT VALID SQL;');
         }
         // The marker exists...
         self::assertSame(['900_bad.sql'], Migrator::failures($this->pdo));
+        // ...and so does the IN_PROGRESS pre-execution barrier that would
+        // survive a hard kill between DDL and the applied-row insert.
+        self::assertSame(['900_bad.sql'], Migrator::inProgress($this->pdo));
         // ...the partial DDL really is there (no rollback)...
         self::assertNotFalse($this->pdo->query("SHOW TABLES LIKE 'mm_migrator_scratch'")->fetch());
         // ...and any further apply is refused.
@@ -102,6 +99,7 @@ THIS IS NOT VALID SQL;');
         $good = $this->scratchFile('900_bad.sql', 'CREATE TABLE mm_migrator_scratch (id INT)');
         self::assertSame(['900_bad.sql'], Migrator::applyFiles($this->pdo, [$good]));
         self::assertSame([], Migrator::failures($this->pdo));
+        self::assertSame([], Migrator::inProgress($this->pdo));
     }
 
     public function testBaselineRecordingRequiresDeliberateMarker(): void

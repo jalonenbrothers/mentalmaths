@@ -84,11 +84,13 @@ if ($baseline !== null) {
 
 if ($wantsRepair) {
     $failed = App\Infrastructure\Migrator::failures($pdo);
-    if ($failed === []) {
-        echo "No failure markers to repair.\n";
+    $inProgress = App\Infrastructure\Migrator::inProgress($pdo);
+    if ($failed === [] && $inProgress === []) {
+        echo "No failure or in-progress markers to repair.\n";
     } else {
         App\Infrastructure\Migrator::clearFailures($pdo);
-        echo 'Cleared failure marker(s): ' . implode(', ', $failed) . "\n";
+        $names = array_merge($failed, $inProgress);
+        echo 'Cleared barrier marker(s): ' . implode(', ', $names) . "\n";
         echo "Operator confirmation assumed: the partial schema was reconciled manually.\n";
     }
 }
