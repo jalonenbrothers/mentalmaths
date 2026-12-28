@@ -11,6 +11,7 @@ Options -Indexes -MultiViews
   # 1) Fail closed for sensitive paths and files (403 Forbidden).
   RewriteRule ^(\.git|\.github|\.env.*|config\.local\.php|config\.local\.example\.php|src|tests|bin|database|docs|scripts|docker)(/|$) - [F,L]
   RewriteRule ^(compose\.ya?ml|Dockerfile|docker-compose[^/]*\.ya?ml)(/|$) - [F,L]
+  RewriteRule ^composer\.dev\.(json|lock)$ - [F,L]
 
   # 2) Serve everything else from public/.
   RewriteCond %{REQUEST_URI} !^/public/
@@ -19,11 +20,11 @@ Options -Indexes -MultiViews
 
 # Belt and braces: even if mod_rewrite is unavailable or a rule is missed,
 # never serve dotfiles, secrets, sources, SQL or logs.
-<FilesMatch "(^\.|\.(env|sql|log|ini|conf|sh|md)$)">
+<FilesMatch "(^\.|\.(env|sql|log|ini|conf|sh|md)$|^composer\.dev\.(json|lock)$)">
   Require all denied
 </FilesMatch>
 <IfModule !mod_authz_core.c>
-  <FilesMatch "(^\.|\.(env|sql|log|ini|conf|sh|md)$)">
+  <FilesMatch "(^\.|\.(env|sql|log|ini|conf|sh|md)$|^composer\.dev\.(json|lock)$)">
     Order allow,deny
     Deny from all
   </FilesMatch>

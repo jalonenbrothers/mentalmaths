@@ -19,9 +19,10 @@ docker compose exec -T -e MM_ALLOW_TEST_DB_RESET=1 -e APP_ENV=testing \
   -e MM_TEST_ADMIN_USER=root -e MM_TEST_ADMIN_PASSWORD="$DB_ROOT_PASSWORD" \
   -e DB_TEST_NAME=mental_maths_test \
   web sh -ec '
-  # Dev-only Composer bootstrap: install PHPUnit if vendor/ is missing.
+  # Dev-only Composer bootstrap: the deliberately renamed manifest avoids
+  # Hostinger's automatic Composer install on Git deployment.
   if [ ! -x vendor/bin/phpunit ]; then
-    composer install --no-interaction --no-progress
+    COMPOSER=composer.dev.json composer install --no-interaction --no-progress
   fi
   find src public tests bin -name "*.php" -print0 | xargs -0 -n1 php -l >/dev/null
   php tests/run.php
