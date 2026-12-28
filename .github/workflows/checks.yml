@@ -53,7 +53,7 @@ jobs:
           coverage: none
           extensions: pdo_mysql, curl
       - name: Install dev dependencies (PHPUnit only)
-        run: composer install --no-interaction --no-progress
+        run: COMPOSER=composer.dev.json composer install --no-interaction --no-progress
       - name: Apply versioned migrations (dev database)
         run: php bin/migrate.php
       - name: Integration suite (isolated test DB + HTTP API)
