@@ -36,7 +36,7 @@ try {
     SessionSecurity::start($config);
     $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
     $action = $_GET['action'] ?? 'state';
-    if (!is_string($action) || !in_array($action, ['state', 'start', 'answer', 'next'], true)) {
+    if (!is_string($action) || !in_array($action, ['state', 'start', 'answer', 'next', 'forget'], true)) {
         respond(404, ['error' => 'Unknown action.']);
     }
     if (($action === 'state' && $method !== 'GET') || ($action !== 'state' && $method !== 'POST')) {
@@ -64,6 +64,20 @@ try {
     $questionId = static fn (): string => is_string($body['question_id'] ?? null) && $body['question_id'] !== ''
         ? $body['question_id']
         : throw new InvalidArgumentException('Your page is out of sync — reload and try again.');
+    if ($action === 'forget') {
+        // PR D: "Reset my progress" — delete THIS anonymous guest profile;
+        // the schema's ON DELETE CASCADE removes its rounds, questions and
+        // attempts with it (a single atomic statement, so a failure can
+        // never leave a half-deleted state). The mm_guest cookie is expired
+        // with attributes matching how it was set. We must NOT re-create a
+        // guest in this request; the next visit starts a fresh identity
+        // with empty history, and a second tab holding the old cookie
+        // value gets a NEW guest too (the old token hash is gone).
+        $del = $pdo->prepare('DELETE FROM guest_profiles WHERE id = ?');
+        $del->execute([$profileId]);
+        GuestIdentity::forget($config);
+        respond(200, ['game' => null, 'stats' => ['sessions' => 0, 'correct' => 0, 'questions' => 0, 'accuracy' => 0], 'reset' => true]);
+    }
     $result = match ($action) {
         'state' => $service->state($profileId),
         'start' => $service->start($profileId, is_string($body['skill'] ?? null) ? $body['skill'] : '', is_string($body['difficulty'] ?? null) ? $body['difficulty'] : ''),

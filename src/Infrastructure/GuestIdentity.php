@@ -28,4 +28,23 @@ final class GuestIdentity
         $stmt->execute(['hash' => hash('sha256', $raw)]);
         return (int) $pdo->lastInsertId();
     }
+
+    /**
+     * PR D: expire the mm_guest cookie (after its profile row was
+     * deleted), using the SAME attributes it was set with so the browser
+     * reliably replaces it. Also clears the request-local copy so a later
+     * ensure() in the same request cannot resurrect the old value.
+     * @param array<string,mixed> $config
+     */
+    public static function forget(array $config = []): void
+    {
+        $secureConfig = $config['APP_COOKIE_SECURE'] ?? getenv('APP_COOKIE_SECURE');
+        $secure = $secureConfig === '1' || $secureConfig === 1 || ($secureConfig === false && !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
+        setcookie(self::COOKIE, '', [
+            'expires' => 1,
+            'path' => '/', 'secure' => $secure,
+            'httponly' => true, 'samesite' => 'Lax',
+        ]);
+        unset($_COOKIE[self::COOKIE]);
+    }
 }

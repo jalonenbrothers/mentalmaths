@@ -155,6 +155,21 @@
   function goHome() { clearError(); changeView('home'); } // the round stays active in the database — Resume is offered
   $('resume-button').addEventListener('click', () => renderGame());
   $('back-home').addEventListener('click', goHome);
+
+  // PR D: Reset my progress — wipe this device's anonymous practice data.
+  // Explicit, honest, irrevocable confirmation in child-readable words.
+  $('reset-progress').addEventListener('click', () => {
+    const msg = 'This will wipe ALL your practice records on this device —\n'
+      + 'your scores, your rounds and your history.\n\n'
+      + 'This cannot be undone. Wipe everything?';
+    if (!window.confirm(msg)) return;
+    run('forget', {}, () => {
+      // receive() has already applied the fresh (empty) server state.
+      $('resume-banner').hidden = true;
+      $('reset-note').hidden = false;
+      changeView('home');
+    });
+  });
   $('result-home').addEventListener('click', goHome);
   $('play-again').addEventListener('click', () => run('start', lastChoices, () => renderGame()));
 
