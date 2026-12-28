@@ -3,126 +3,155 @@ declare(strict_types=1);
 
 namespace App\Service;
 
-use App\Contracts\PracticeRepository;
+use App\Contracts\DurablePracticeRepository;
 use App\Math\Problem;
 use App\Math\ProblemGenerator;
 use InvalidArgumentException;
 use LogicException;
 
-/** The browser never receives the hidden correct answer until it submits an answer. */
+/**
+ * Database-authoritative practice orchestration (M2.2). The PHP session
+ * carries CSRF/security state only — every question, answer and score
+ * lives in the durable repository, so an interrupted browser, a lost
+ * response or a second tab always converges on the same database truth.
+ *
+ * The browser never receives a hidden correct answer until it submits
+ * an answer; the correct value only ever appears inside feedback.
+ */
 final class PracticeService
 {
     private const QUESTIONS = 10;
-    /** @var array<string,mixed> */
-    private array $session;
 
-    /** @param array<string,mixed> $session PHP session storage passed by reference */
     public function __construct(
-        private readonly PracticeRepository $repository,
+        private readonly DurablePracticeRepository $rounds,
         private readonly ProblemGenerator $generator,
-        array &$session,
     ) {
-        $this->session =& $session;
     }
 
+    /** Atomically abandon any active round and start a new one with Q1 persisted. */
     public function start(int $profileId, string $skill, string $difficulty): array
     {
         ProblemGenerator::validate($skill, $difficulty);
-        $game = [
-            'id' => bin2hex(random_bytes(16)),
-            'profile_id' => $profileId,
-            'skill' => $skill,
-            'difficulty' => $difficulty,
-            'total' => self::QUESTIONS,
-            'index' => 0,
-            'correct' => 0,
-            'status' => 'active',
-            'answered' => false,
-            'feedback' => null,
-            'problem' => $this->generator->generate($skill, $difficulty)->toArray(),
-        ];
-        $this->repository->start($game['id'], $profileId, $skill, $difficulty, self::QUESTIONS);
-        $this->session['game'] = $game;
+        $first = $this->generator->generate($skill, $difficulty);
+        $this->rounds->startRound(bin2hex(random_bytes(16)), $profileId, $skill, $difficulty, self::QUESTIONS, $first);
         return $this->state($profileId);
     }
 
-    public function answer(int $profileId, int $answer): array
+    /**
+     * Grade the persisted question identified by $questionId, exactly
+     * once. Identical retries (including a lost FINAL response on a
+     * completed round) recover the committed feedback; a changed answer
+     * for an already-answered question is a conflict; anything stale is
+     * rejected so a delayed tab can never score against a newer question.
+     */
+    public function answer(int $profileId, string $questionId, int $answer): array
     {
         if ($answer < -999999 || $answer > 999999) {
             throw new InvalidArgumentException('Please enter a number between -999999 and 999999.');
         }
-        $game = $this->currentGame($profileId);
-        if ($game['status'] !== 'active' || $game['answered']) {
-            throw new LogicException('This question has already been answered.');
+        $round = $this->currentOrCompletedRound($profileId);
+        $questionNo = $this->rounds->questionNoFor($round['id'], $questionId);
+        if ($questionNo === null) {
+            throw new LogicException('This question does not belong to your current round.');
         }
-        $problem = Problem::fromArray($game['problem']);
-        $correct = $problem->answer() === $answer;
-        $final = $game['index'] + 1 === $game['total'];
-        // Persist first, so database failure cannot award a score in memory.
-        $this->repository->recordAnswer($game['id'], $profileId, $game['index'] + 1, $problem, $answer, $correct, $final);
-        $game['correct'] += (int) $correct;
-        $game['answered'] = true;
-        $game['status'] = $final ? 'completed' : 'active';
-        $game['feedback'] = [
+        $result = $this->rounds->answerQuestion($round['id'], $profileId, $questionNo, $answer, $questionId);
+        return match ($result['outcome']) {
+            DurablePracticeRepository::ANSWER_SCORED,
+            DurablePracticeRepository::ANSWER_DUPLICATE => $this->state($profileId),
+            DurablePracticeRepository::ANSWER_CONFLICT => throw new LogicException('This question was already answered — your first answer is the one that counts.'),
+            default => throw new LogicException('This question is no longer current. Your round has moved on.'),
+        };
+    }
+
+    /**
+     * Advance to the question after $questionId (which must be the
+     * round's current, answered question). Idempotent: a retry of a
+     * `next` whose response was lost returns the already-persisted next
+     * question (HTTP 200), never generates a second one.
+     */
+    public function next(int $profileId, string $questionId): array
+    {
+        $round = $this->rounds->findActiveRound($profileId);
+        if ($round === null) {
+            throw new LogicException('No active practice round. Start a new one.');
+        }
+        $current = (int) $round['current_question_no'];
+        $questionNo = $this->rounds->questionNoFor($round['id'], $questionId);
+        if ($questionNo === $current) {
+            $nextProblem = $this->generator->generate((string) $round['skill'], (string) $round['difficulty']);
+            $moved = $this->rounds->ensureQuestion($round['id'], $profileId, $questionNo + 1, $nextProblem, $questionId);
+            if ($moved === null) {
+                throw new LogicException('Answer the current question first.');
+            }
+        } elseif ($questionNo !== $current - 1) {
+            // Not the current question and not an idempotent retry of the
+            // immediately preceding one: stale tab.
+            throw new LogicException('This question is no longer current. Your round has moved on.');
+        }
+        return $this->state($profileId);
+    }
+
+    /**
+     * The recoverable view: the guest's active round (exact question and
+     * feedback), or the latest completed round until a new round starts,
+     * or nothing — derived entirely from the database.
+     */
+    public function state(int $profileId): array
+    {
+        $stats = $this->rounds->stats($profileId);
+        $round = $this->rounds->findActiveRound($profileId) ?? $this->rounds->findCompletedRound($profileId);
+        if ($round === null) {
+            return ['game' => null, 'stats' => $stats];
+        }
+        return ['game' => $this->gameView((string) $round['id'], $round), 'stats' => $stats];
+    }
+
+    /** @param array<string,mixed> $round */
+    private function gameView(string $sessionId, array $round): array
+    {
+        $number = (int) $round['current_question_no'];
+        $stored = $this->rounds->questionWithIdentity($sessionId, $number);
+        $attempt = $this->rounds->attemptFor($sessionId, $number);
+        $problem = $stored['problem'] ?? null;
+        return [
+            'skill' => (string) $round['skill'],
+            'difficulty' => (string) $round['difficulty'],
+            'total' => (int) $round['total_questions'],
+            'number' => $number,
+            'correct' => (int) $round['correct_count'],
+            'status' => (string) $round['status'],
+            'answered' => $attempt !== null,
+            'question' => $problem === null ? null : [
+                'id' => $stored['question_id'],
+                'expression' => $problem->expression(),
+                'hint' => $problem->hint(),
+            ],
+            'feedback' => $this->feedbackView($problem, $attempt),
+        ];
+    }
+
+    /** @param array{submitted_answer:int, is_correct:bool}|null $attempt */
+    private function feedbackView(?Problem $problem, ?array $attempt): ?array
+    {
+        if ($problem === null || $attempt === null) {
+            return null;
+        }
+        $correct = $attempt['is_correct'];
+        return [
             'correct' => $correct,
             'answer' => $problem->answer(),
             'explanation' => $problem->explanation(),
             'message' => $correct ? 'You got it! Great thinking.' : 'Good try! Every question helps you learn.',
         ];
-        $this->session['game'] = $game;
-        return $this->state($profileId);
-    }
-
-    public function next(int $profileId): array
-    {
-        $game = $this->currentGame($profileId);
-        if ($game['status'] !== 'active' || !$game['answered']) {
-            throw new LogicException('Answer the current question first.');
-        }
-        $game['index']++;
-        $game['answered'] = false;
-        $game['feedback'] = null;
-        $game['problem'] = $this->generator->generate($game['skill'], $game['difficulty'])->toArray();
-        $this->session['game'] = $game;
-        return $this->state($profileId);
-    }
-
-    public function state(int $profileId): array
-    {
-        $game = $this->session['game'] ?? null;
-        if (is_array($game) && ($game['profile_id'] ?? null) !== $profileId) {
-            $game = null;
-        }
-        if ($game === null) {
-            return ['game' => null, 'stats' => $this->repository->stats($profileId)];
-        }
-        $problem = Problem::fromArray($game['problem']);
-        return [
-            'game' => [
-                'skill' => $game['skill'],
-                'difficulty' => $game['difficulty'],
-                'total' => $game['total'],
-                'number' => $game['index'] + 1,
-                'correct' => $game['correct'],
-                'status' => $game['status'],
-                'answered' => $game['answered'],
-                'question' => [
-                    'expression' => $problem->expression(),
-                    'hint' => $problem->hint(),
-                ],
-                'feedback' => $game['feedback'],
-            ],
-            'stats' => $this->repository->stats($profileId),
-        ];
     }
 
     /** @return array<string,mixed> */
-    private function currentGame(int $profileId): array
+    private function currentOrCompletedRound(int $profileId): array
     {
-        $game = $this->session['game'] ?? null;
-        if (!is_array($game) || ($game['profile_id'] ?? null) !== $profileId) {
-            throw new LogicException('No active practice session. Start a new one.');
+        $round = $this->rounds->findActiveRound($profileId) ?? $this->rounds->findCompletedRound($profileId);
+        if ($round === null) {
+            throw new LogicException('No active practice round. Start a new one.');
         }
-        return $game;
+        return $round;
     }
 }

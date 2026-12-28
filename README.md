@@ -173,18 +173,41 @@ The first build deliberately avoids scoring pressure and competition. Accuracy i
 
 ### What the integration suite covers
 
-Database level (`DatabaseRoundIntegrationTest`): full start→answer→next
-→complete lifecycle persistence; **wrong-first-answer persistence
-(regression for the MYSQL_ATTR_FOUND_ROWS fix)**; double submission
-rejected and scored once; the `(session_id, question_no)` unique
-constraint enforced at SQL level; stats accuracy; session loss drops the
-active game but keeps database stats.
+Database level (`DurableRoundIntegrationTest`, `ConcurrencyIntegrationTest`,
+`MigrationUpgradeTest`): full durable lifecycle; exactly-once answers with
+duplicate/conflict/stale outcomes; idempotent `next`; **wrong-first-answer
+persistence (regression for the MYSQL_ATTR_FOUND_ROWS fix)**; the
+`(session_id, question_no)` unique constraint at SQL level; session-row
+and guest-row `FOR UPDATE` locking, including a genuinely overlapping
+two-connection answer race; guest isolation; **tested upgrade from the
+M2.1 schema** (completed history preserved, legacy active rounds
+explicitly abandoned, no fabricated questions).
 
 HTTP level (`HttpApiTest`): the same lifecycle over HTTP; **CSRF failure
 returns 419, never 500 (regression for the status-line fix)**; invalid
-JSON body → 400; wrong method → 405; unsupported skill → 422; duplicate
-answer → 409 with no score inflation; cross-browser guest isolation;
-session loss over HTTP.
+JSON body → 400; wrong method → 405; unsupported skill → 422; **missing
+question identity → 422**; identical answer retry → **200 with the
+original feedback**; changed answer → **409**; duplicate `next` → the
+same persisted question (200); `next` before answering → 409; **PHP
+session loss with the guest cookie retained → exact resume of position,
+feedback and question identity, continued with a fresh CSRF token**; two
+tabs sharing a guest (different sessions) → one round, no double score,
+stale tab → 409; completed results recoverable until a new round;
+cross-browser isolation; **no correct-answer leakage before submission**.
+
+### M2.2 durable rounds — behaviour notes
+
+- The database is authoritative for the current question, answer and
+  progress; the PHP session carries CSRF/security only.
+- `answer`/`next` REQUIRE `question_id` (the opaque identity returned in
+  every question object). A delayed tab or a retried submission can
+  never be graded against a newer question.
+- Identical retries recover the committed feedback (HTTP 200); changed
+  answers and stale submissions are HTTP 409 — the original attempt and
+  score always stay authoritative; `next` is idempotent.
+- The home screen shows a **Resume** card for an active round and never
+  silently abandons it; starting a new round asks for confirmation.
+- Completed results stay recoverable (same guest) until a new round.
 
 ## Staging deployment (shared hosting, git-push)
 

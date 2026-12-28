@@ -64,3 +64,30 @@ an FK would need a lossy backfill — canonical join remains
 derived from the immutable persisted operands; the legacy-abandon UPDATE
 in 002 runs after the ALTER that adds `abandoned_at` (an ordering bug the
 integration suite caught before it could ever reach staging).
+
+---
+
+# Test report addendum — PR C / M2.2 durable service (28 December 2026)
+
+**Scope:** DB-authoritative service + question-identity API + idempotent
+recovery + Resume UX. The old PHP-session game state and the old
+`PracticeRepository`/`MysqlPracticeRepository` are REMOVED (the durable
+repository from PR B is the only round storage).
+
+| Check | Result | Notes |
+| --- | --- | --- |
+| Native unit suite | PASS | 9 tests: generator (400×15 questions), Problem validation, arithmetic correctness, full lifecycle with duplicate-retry/conflict coverage, session-loss invisibility (state derives from DB), incorrect answers, guest isolation incl. foreign question identity, out-of-range answers. |
+| HTTP lifecycle | PASS | Full round over HTTP with question identities required on answer/next (missing identity → 422). |
+| Identical retry | PASS | HTTP 200 with the ORIGINAL feedback, zero writes, no score inflation; changed answer → 409. |
+| Duplicate next | PASS | Lost-response retry returns the same persisted question (200); next-before-answering → 409. |
+| Session loss, guest cookie retained (handoff case 12) | PASS | New tab sharing only the guest cookie resumes the exact question number, settings, answered state, feedback and question identity; continues with a fresh CSRF token. |
+| Two tabs, one guest | PASS | Second session sees the SAME round (no phantom round, stats untouched); tab B answers, tab A's identical answer is a 200 recovery with no double score; after B advances, A's stale answer is 409 and does not move the round. |
+| Completion recovery | PASS | Completed result recoverable from a fresh session until a new round starts; changed final answer → 409; history preserved in stats. |
+| Answer leakage | PASS | No answer key and no correct value anywhere in state/start responses before submission (checked on the wire). |
+| Migration cutover | PASS | PR B's MigrationUpgradeTest (M2.1 schema+data → 002) continues green; PR B and PR C deploy together per the review's release condition. |
+| Browser QA (real Apache, dev layout) | PASS | Start → correct answer with feedback → Back to choices shows the Resume card ("question 1 of 10") → full page RELOAD keeps the card (DB-derived) → Resume returns to the SAME answered question with its feedback → Next advances to Q2 with correct running score; no console errors. |
+
+**Acceptance gate status:** a child can interrupt (navigate home, close
+the tab, lose the PHP session entirely) and resume at the exact question
+with the same feedback, without duplicating a score or seeing a different
+question; Quick Practice works with no registration, exactly as before.

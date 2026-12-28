@@ -5,8 +5,7 @@ use App\Http\InvalidCsrfToken;
 use App\Http\SessionSecurity;
 use App\Infrastructure\Database;
 use App\Infrastructure\GuestIdentity;
-use App\Infrastructure\MysqlPracticeRepository;
-use App\Math\ProblemGenerator;
+use App\Infrastructure\MysqlDurablePracticeRepository;
 use App\Service\PracticeService;
 
 $appRoot = getenv('MM_APP_ROOT') ?: dirname(__DIR__);
@@ -58,12 +57,18 @@ try {
     }
     $pdo = Database::connect($config);
     $profileId = GuestIdentity::ensure($pdo, $config);
-    $service = new PracticeService(new MysqlPracticeRepository($pdo), new ProblemGenerator(), $_SESSION);
+    // M2.2: the database is authoritative for round state; the PHP
+    // session carries CSRF/security only. Question identities are
+    // REQUIRED on answer/next (coordinated release with the frontend).
+    $service = new PracticeService(new MysqlDurablePracticeRepository($pdo), new App\Math\ProblemGenerator());
+    $questionId = static fn (): string => is_string($body['question_id'] ?? null) && $body['question_id'] !== ''
+        ? $body['question_id']
+        : throw new InvalidArgumentException('Your page is out of sync — reload and try again.');
     $result = match ($action) {
         'state' => $service->state($profileId),
         'start' => $service->start($profileId, is_string($body['skill'] ?? null) ? $body['skill'] : '', is_string($body['difficulty'] ?? null) ? $body['difficulty'] : ''),
-        'answer' => $service->answer($profileId, is_int($body['answer'] ?? null) ? $body['answer'] : throw new InvalidArgumentException('Enter a whole number to answer.')),
-        'next' => $service->next($profileId),
+        'answer' => $service->answer($profileId, $questionId(), is_int($body['answer'] ?? null) ? $body['answer'] : throw new InvalidArgumentException('Enter a whole number to answer.')),
+        'next' => $service->next($profileId, $questionId()),
     };
     respond(200, $result);
 } catch (InvalidCsrfToken $e) {

@@ -100,6 +100,25 @@ final class MysqlDurablePracticeRepository implements DurablePracticeRepository
         ];
     }
 
+    public function questionNoFor(string $sessionId, string $questionId): ?int
+    {
+        $stmt = $this->pdo->prepare('SELECT question_no FROM practice_questions WHERE session_id = ? AND question_id = ?');
+        $stmt->execute([$sessionId, $questionId]);
+        $no = $stmt->fetchColumn();
+        return $no === false ? null : (int) $no;
+    }
+
+    public function attemptFor(string $sessionId, int $questionNo): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT submitted_answer, is_correct FROM attempts WHERE session_id = ? AND question_no = ?');
+        $stmt->execute([$sessionId, $questionNo]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row === false ? null : [
+            'submitted_answer' => (int) $row['submitted_answer'],
+            'is_correct' => (bool) $row['is_correct'],
+        ];
+    }
+
     public function answerQuestion(string $sessionId, int $profileId, int $questionNo, int $submitted, ?string $questionId = null): array
     {
         $this->pdo->beginTransaction();

@@ -22,6 +22,39 @@ final class HttpClient
         @unlink($this->cookieJar);
     }
 
+    /**
+     * A new browser that SHARES the anonymous guest cookie but has a
+     * fresh session (and therefore a fresh CSRF token): models a second
+     * tab, or a PHP-session loss with the guest cookie retained.
+     */
+    public static function newTabSharingGuest(self $original): self
+    {
+        $new = new self();
+        $guest = $original->cookieValue('mm_guest');
+        if ($guest === null) {
+            throw new \RuntimeException('original browser has no guest cookie yet');
+        }
+        file_put_contents($new->cookieJar, "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tmm_guest\t{$guest}\n");
+        return $new;
+    }
+
+    public function cookieValue(string $name): ?string
+    {
+        if (!is_file($this->cookieJar)) {
+            return null;
+        }
+        foreach (file($this->cookieJar, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+            // curl stores HttpOnly cookies with a '#HttpOnly_' domain prefix.
+            $line = (string) preg_replace('/^#HttpOnly_/', '', $line);
+            if (str_starts_with($line, '#')) { continue; }
+            $parts = explode("\t", $line);
+            if (count($parts) >= 7 && $parts[5] === $name) {
+                return $parts[6];
+            }
+        }
+        return null;
+    }
+
     /** @return array{status:int, body:string, json:?array} */
     public function request(string $method, string $path, ?array $json = null, array $headers = []): array
     {
@@ -107,6 +140,10 @@ final class HttpClient
         $wrongGiven = [];
         for ($i = 0; $i < 10; $i++) {
             $game = $r['json']['game'] ?? [];
+            $questionId = $game['question']['id'] ?? null;
+            if (!is_string($questionId)) {
+                throw new \RuntimeException('no question identity in response');
+            }
             if (!preg_match('/(-?\d+)\s*([+\-\x{00d7}\x{00f7}])\s*(-?\d+)/u', $game['question']['expression'] ?? '', $m)) {
                 throw new \RuntimeException('cannot parse expression: ' . ($game['question']['expression'] ?? '?'));
             }
@@ -119,7 +156,7 @@ final class HttpClient
                 "\u{00f7}" => intdiv($a, $b),
             };
             $isWrong = in_array($i, $wrongOn, true);
-            $r = $this->request('POST', '/api.php?action=answer', ['answer' => $isWrong ? $value + 1 : $value], ['X-CSRF-Token' => $token]);
+            $r = $this->request('POST', '/api.php?action=answer', ['question_id' => $questionId, 'answer' => $isWrong ? $value + 1 : $value], ['X-CSRF-Token' => $token]);
             if ($r['status'] !== 200) {
                 throw new \RuntimeException("answer q{$i} failed: " . $r['body']);
             }
@@ -136,7 +173,7 @@ final class HttpClient
                 $correct++;
             }
             if ($i < 9) {
-                $r = $this->request('POST', '/api.php?action=next', [], ['X-CSRF-Token' => $token]);
+                $r = $this->request('POST', '/api.php?action=next', ['question_id' => $questionId], ['X-CSRF-Token' => $token]);
                 if ($r['status'] !== 200) {
                     throw new \RuntimeException("next q{$i} failed: " . $r['body']);
                 }

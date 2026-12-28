@@ -34,12 +34,17 @@
     };
     const response = await fetch(`api.php?action=${encodeURIComponent(action)}`, { ...options, credentials: 'same-origin' });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+    if (!response.ok) {
+      const error = new Error(data.error || `Request failed (${response.status})`);
+      error.status = response.status; // callers resync on 409
+      throw error;
+    }
     return data;
   }
   function receive(data) {
     state.game = data.game;
     state.stats = data.stats;
+    renderResumeBanner();
     if (state.stats) {
       $('stat-sessions').textContent = state.stats.sessions;
       $('stat-correct').textContent = state.stats.correct;
@@ -95,24 +100,44 @@
     if (state.busy) return;
     clearError(); busy(true);
     try { receive(await api(action, payload)); callback?.(); }
-    catch (error) { showError(error.message || 'Something went wrong.'); }
+    catch (error) {
+      showError(error.message || 'Something went wrong.');
+      // A 409 means our view is out of date (another tab, a retried
+      // answer, a moved round). Resync from the database truth instead
+      // of leaving the screen inconsistent.
+      if (error.status === 409) {
+        try { receive(await api('state')); renderGame(); } catch { /* keep the error visible */ }
+      }
+    }
     finally { busy(false); }
+  }
+  // The home screen never silently abandons a round: an active round
+  // shows a Resume card; starting a new one asks first.
+  function renderResumeBanner() {
+    const banner = $('resume-banner');
+    const active = state.game && state.game.status === 'active';
+    banner.hidden = !active;
+    if (active) {
+      $('resume-text').textContent = `You have a round in progress — question ${state.game.number} of ${state.game.total}.`;
+    }
   }
   $('setup-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const fd = new FormData(event.currentTarget);
     lastChoices = { skill: fd.get('skill'), difficulty: fd.get('difficulty') };
+    if (state.game && state.game.status === 'active'
+        && !window.confirm('Starting a new round will end your round in progress. Start anyway?')) return;
     run('start', lastChoices, () => renderGame());
   });
   $('answer-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const raw = $('answer-input').value.trim();
     if (!/^-?\d{1,6}$/.test(raw)) { showError('Please enter a whole number (up to six digits).'); return; }
-    run('answer', { answer: Number(raw) }, () => renderGame({ revealLastFeedback: true }));
+    run('answer', { question_id: state.game.question.id, answer: Number(raw) }, () => renderGame({ revealLastFeedback: true }));
   });
   $('next-button').addEventListener('click', () => {
     if (state.game?.status === 'completed') { renderResults(); return; }
-    run('next', {}, () => renderGame());
+    run('next', { question_id: state.game.question.id }, () => renderGame());
   });
   $('hint-toggle').addEventListener('click', () => {
     const opening = $('hint-text').hidden;
@@ -120,7 +145,8 @@
     $('hint-toggle').setAttribute('aria-expanded', String(opening));
     $('hint-toggle').textContent = opening ? '✧ Hide hint' : '✧ Need a little hint?';
   });
-  function goHome() { clearError(); changeView('home'); }
+  function goHome() { clearError(); changeView('home'); } // the round stays active in the database — Resume is offered
+  $('resume-button').addEventListener('click', () => renderGame());
   $('back-home').addEventListener('click', goHome);
   $('result-home').addEventListener('click', goHome);
   $('play-again').addEventListener('click', () => run('start', lastChoices, () => renderGame()));

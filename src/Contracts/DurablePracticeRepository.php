@@ -42,6 +42,23 @@ interface DurablePracticeRepository
      */
     public function questionWithIdentity(string $sessionId, int $questionNo): ?array;
 
+    /**
+     * Reverse lookup for API mutations: which question number does this
+     * opaque question_id belong to within the round? Null when the
+     * identity does not exist in that round. This is how the API accepts
+     * client-supplied identities without trusting positions.
+     */
+    public function questionNoFor(string $sessionId, string $questionId): ?int;
+
+    /**
+     * The committed attempt for one question, for state/feedback views:
+     * ['submitted_answer' => int, 'is_correct' => bool], or null when the
+     * question has not been answered yet.
+     *
+     * @return array{submitted_answer:int, is_correct:bool}|null
+     */
+    public function attemptFor(string $sessionId, int $questionNo): ?array;
+
     public const ANSWER_SCORED = 'scored';
     public const ANSWER_DUPLICATE = 'duplicate';
     public const ANSWER_CONFLICT = 'conflict';

@@ -49,7 +49,12 @@ $csrf = htmlspecialchars($_SESSION['csrf'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'
           </div>
         </div>
 
-        <div class="setup-card">
+        <div id="resume-banner" class="setup-card" hidden style="border-color: var(--brand, #6c5ce7); margin-bottom: 1rem;">
+        <p id="resume-text" style="margin: 0 0 .75rem;"></p>
+        <button type="button" id="resume-button" class="btn btn-primary">Resume my round →</button>
+      </div>
+
+      <div class="setup-card">
           <span class="card-step">01 / GET STARTED</span>
           <h2>Build your brain boost</h2>
           <p class="muted">Ten questions. No pressure. Just progress.</p>
