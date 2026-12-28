@@ -37,3 +37,27 @@
 - [ ] PHP files in `src/`, `tests/`, `.env` and `config.local.php` cannot be fetched from public URL.
 - [ ] Public site uses HTTPS and secure cookies; no phpMyAdmin exposed to the internet.
 - [ ] Retention/deletion implemented and checked, rate limiting enabled, accessibility and child privacy review done.
+
+---
+
+# Addendum — M2.1/M2.1.1 automated coverage (28 December 2026)
+
+The following items from the checklist above are now covered by the
+automated suites (run `bash scripts/test.sh`; staging runs
+`bash scripts/smoke.sh https://<host>` instead — the destructive test
+suite must NEVER run against staging/production):
+
+- Round start/answer/next/complete; wrong first answer persistence;
+  double-click Check/Next scoring at most once (DB + HTTP).
+- POST without CSRF → 419; unsupported skill → 422; decimal/letters →
+  rejected without submission; one attempt per answered question (SQL
+  unique constraint).
+- Incognito/browser isolation; refresh mid-session; session loss keeps
+  DB stats.
+- Deployment hardening: src/tests/bin/database/docs/.git/.env all 403
+  via the root .htaccess, verified by scripts/smoke.sh and the CI
+  apache-smoke job.
+
+Still manual: browser accessibility (keyboard-only, screen reader,
+200% zoom, contrast), staging migration/round-trip verification
+(M2.2 acceptance), and the privacy/child-welfare review.

@@ -11,33 +11,25 @@ A light, web-first mental maths application for ages roughly 9+, using **PHP 8.4
 - Anonymous browser-specific practice history stored in MariaDB. The browser cookie contains a random token; the database stores its SHA-256 hash.
 - Server-side problem/answer validation, prepared SQL, CSRF protection, basic security headers.
 - Plain CSS responsive UI and JavaScript Fetch, with zero bundling.
-- Test runner without Composer, CI unit tests, Docker/Apache/MariaDB and phpMyAdmin.
+- Test runner without Composer, CI unit + MariaDB integration + Apache smoke tests, dev-only Docker/Apache/MariaDB + phpMyAdmin.
 
 **Not included yet:** adaptive confidence levels, XP, personalised lessons, multi-device syncing, parent/teacher accounts, PWA offline mode, push notifications, admin panel, multiplayer, real-time API tests. See `docs/DEVELOPMENT_PLAN.md` for phased implementation and acceptance criteria.
 
-## Windows 11 / WSL2 / Docker quickstart
-
-Open Ubuntu WSL2 in VS Code. Keep the project on the Linux filesystem for fast filesystem access:
+## Quickstart (canonical, fresh clone)
 
 ```bash
-cd ~/projects
-# unzip mental-maths-starter.zip here, or clone the repository
-cd mental-maths-starter
-cp .env.example .env
-# Edit .env: use private passwords rather than the example development placeholders.
+cp .env.example .env         # set DB_PASSWORD + DB_ROOT_PASSWORD
+bash scripts/dev-setup.sh    # generates the UNTRACKED Docker dev env
 docker compose up -d --build
-docker compose exec web php tests/run.php
+bash scripts/migrate.sh      # versioned migrations (ledger-based)
+bash scripts/test.sh         # ONE command: lint + native unit + integration
 ```
 
-Now open:
-
-- **App:** http://localhost:8088
-- **phpMyAdmin:** http://localhost:8089 (server `db`, user/password from `.env`)
-- **Health:** http://localhost:8088/health.php (expect `{"status":"ok"}`)
-
-If ports are occupied, change `WEB_PORT` and `PMA_PORT` in `.env`. Host bindings are loopback-only, so the DB admin panel is not directly exposed to your local network. MariaDB is not published as a host port.
-
-**Important:** SQL in `database/init/001_schema.sql` runs automatically **only for a fresh MariaDB volume**. If you already ran an earlier image, don't expect changed SQL to re-run. For this starter, use a new project/volume or apply a migration manually. Do not delete a volume containing data you want to retain.
+- **App:** http://localhost:8088 · **phpMyAdmin:** http://localhost:8089 (server `db`, credentials from `.env`) · **Health:** http://localhost:8088/health.php
+- If ports are occupied, change `WEB_PORT` and `PMA_PORT` in `.env`. Host bindings are loopback-only; MariaDB is not published as a host port.
+- The Docker environment is **deliberately not tracked in git** (shared-hosting deploy does not use it); `scripts/dev-setup.sh` is its canonical generator and regenerates it idempotently on any fresh clone.
+- `scripts/test.sh` installs the dev-only Composer dependencies (PHPUnit) inside the container when missing — no host Composer is required.
+- The dev Apache document root is the **repository root on purpose**: it simulates the shared-hosting layout so the root `.htaccess` does all routing and hardening work in development exactly as in production.
 
 ## Try these tests yourself
 
@@ -74,9 +66,10 @@ src/                    # PSR-4-style PHP OOP code and bootstrap
   Contracts/            # Repository abstraction for testing
   Infrastructure/       # PDO, database storage, anonymous guest identity
   Http/                 # Session and CSRF support
-database/init/           # Bootstrap database schema (one-time on fresh volume)
-docker/                  # Apache and PHP config
+database/migrations/     # Versioned SQL migrations (ledger via bin/migrate.php)
+docker/                  # Apache and PHP config (GENERATED, untracked — see scripts/dev-setup.sh)
 tests/run.php            # Zero-dependency PHP tests
+tests/integration/       # PHPUnit MariaDB + HTTP integration suite
 scripts/                 # Check and shared-hosting deployment helper
 docs/                    # Detailed feature roadmap and acceptance tests
 ```
@@ -85,31 +78,54 @@ docs/                    # Detailed feature roadmap and acceptance tests
 
 Docker uses `.env` (ignored by Git). In a non-Docker LAMP host, either set `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` etc. in the Apache/PHP environment or create `config.local.php` **in the private project root**, modelled on `config.local.example.php` (which contains no real password). In HTTPS production, set `APP_COOKIE_SECURE=1`; serve the app only over HTTPS. If using an Apache reverse proxy, do not depend on untrusted forwarding headers for secure-cookie detection.
 
-## Shared hosting / demo Git deployment
+## Shared hosting deployment (chosen arrangement)
 
-**Do not checkout this whole repository directly into public_html.** It has source, test files and an example env file that should never be web-visible. Keep the Git checkout in a private folder, then publish only `public/` into the webroot. The helper script can do both copies:
+The **chosen and supported** shared-hosting arrangement (matching the
+other MVP apps in this family) is: **deploy the whole repository into
+the document root** (`public_html`) by git push/post-receive, with the
+root `.htaccess` doing all routing and hardening:
 
-```bash
-./scripts/deploy-shared-hosting.sh /home/ACCOUNT/apps/mental-maths /home/ACCOUNT/public_html
-```
-
-The private folder contains the PHP code. Place `config.local.php` there manually; **do not commit it**. Import `database/init/001_schema.sql` into the production database (through your hosting control panel or `mysql` CLI) before loading the site. The deploy helper adds an Apache `SetEnv MM_APP_ROOT` setting to `.htaccess`. Your host must support `AllowOverride FileInfo` and `mod_env`, or you must arrange this equivalent environment variable in the virtual host configuration. The helper updates its generated `SetEnv` entry on repeated deployments; integrate it with your Git post-receive hook or CI job as needed. `rsync` won't delete obsolete public files: remove old files carefully during releases.
-
-A Git push can trigger this helper in a post-receive hook or CI action when your hosting permits shell access. **Directly deploying the entire repo to a public webroot is not the supported secure configuration.** This is an intentional security trade-off, particularly important for an app aimed at children.
+- **Root `.htaccess`** (requires `AllowOverride All`):
+  - denies every sensitive path outright with 403: `src/`, `tests/`,
+    `bin/`, `database/`, `docs/`, `scripts/`, `docker/`, `.git/`,
+    `.github/`, `.env*`, `config.local.php`, compose/Docker files;
+  - rewrites everything else into `public/` (the only web-servable code);
+  - a `FilesMatch` backstop denies dotfiles and
+    `.env/.sql/.log/.ini/.conf/.sh/.md` files even if mod_rewrite is off.
+- Verified by `scripts/smoke.sh` (hardening probes) and the CI
+  `apache-smoke` job — including the mod_php-specific CSRF-419
+  regression.
+- **Configuration**: create `config.local.php` in the repo root (never in
+  `public/`, never committed) from `config.local.example.php`.
+- **Schema**: run `php bin/migrate.php` from the host CLI after the
+  first deploy. If the schema predates the migration ledger, back up,
+  compare the schema, then use
+  `MM_ALLOW_BASELINE_RECORD=1 php bin/migrate.php --record-baseline=001_init.sql`.
+  `CREATE TABLE IF NOT EXISTS` is not a structural equivalence check.
+- **Alternative for stricter hosts**: keep the checkout in a private
+  folder and publish only `public/` via `scripts/deploy-shared-hosting.sh`
+  (private source, rsync'd public files). Both arrangements are
+  supported; pick one per host and keep it consistent.
 
 ### Readiness gates before publishing
 
-- [ ] Only `public/` is web-accessible, and no source, `.env`, or private config is exposed.
-- [ ] HTTPS works; app and session cookies have Secure, HttpOnly and SameSite attributes.
-- [ ] Secrets are not in Git history; production DB uses a least-privileged app user.
-- [ ] Database schema imported; `/health.php` returns `{"status":"ok"}`.
-- [ ] Functional tests complete; backup and recovery procedure verified.
-- [ ] Public privacy notice, retention/deletion process, and child privacy review completed.
-- [ ] Rate limiting and abuse safeguards implemented for public internet exposure.
+- [ ] Only `public/` is effectively web-servable; the smoke script's
+      hardening probes all return 403.
+- [ ] HTTPS works; app and session cookies have Secure, HttpOnly and
+      SameSite attributes (`APP_COOKIE_SECURE=1`).
+- [ ] Secrets are not in Git history; production DB uses a
+      least-privileged app user; bin/ is CLI-only.
+- [ ] Migrations applied and verified (`php bin/migrate.php --status` on
+      the host CLI); `/health.php` returns `{"status":"ok"}`.
+- [ ] `scripts/smoke.sh https://<host>` passes.
+- [ ] Backup and recovery procedure verified; privacy notice, retention
+      and child-privacy review completed before public exposure.
+- [ ] Rate limiting and abuse safeguards implemented for public exposure
+      (M2.3 backlog).
 
 ## MVP limits and known considerations
 
-The active question lives in the PHP server session. Closing the browser may end the active round, but **finished results remain** against the 90-day anonymous guest cookie. Clearing cookies, switching browser/device or private browsing creates a separate identity; there is no account or recovery yet. A new round replaces the unfinished one in the current session. Offline mode is not included. This initial code has unit tests but still needs Docker-backed API integration tests and in-browser accessibility verification before a public release. The current guest cookie expiry does not itself delete database records; add retention/purge before deployment.
+The active question lives in the PHP server session. Closing the browser may end the active round, but **finished results remain** against the 90-day anonymous guest cookie. Clearing cookies, switching browser/device or private browsing creates a separate identity; there is no account or recovery yet. A new round replaces the unfinished one in the current session. Offline mode is not included. Automated coverage: native unit tests plus a MariaDB + HTTP integration suite (M2.1) and an Apache/mod_php smoke job in CI; in-browser accessibility verification is still pending. The current guest cookie expiry does not itself delete database records; add retention/purge before deployment.
 
 The first build deliberately avoids scoring pressure and competition. Accuracy is displayed for finished sessions only. This version is a local-development MVP, **not a child-privacy-compliant public production service by itself**.
 ---

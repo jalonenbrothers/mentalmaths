@@ -9,7 +9,7 @@ Options -Indexes -MultiViews
   RewriteEngine On
 
   # 1) Fail closed for sensitive paths and files (403 Forbidden).
-  RewriteRule ^(\.git|\.github|\.env.*|config\.local\.php|config\.local\.example\.php|src|tests|database|docs|scripts|docker)(/|$) - [F,L]
+  RewriteRule ^(\.git|\.github|\.env.*|config\.local\.php|config\.local\.example\.php|src|tests|bin|database|docs|scripts|docker)(/|$) - [F,L]
   RewriteRule ^(compose\.ya?ml|Dockerfile|docker-compose[^/]*\.ya?ml)(/|$) - [F,L]
 
   # 2) Serve everything else from public/.
