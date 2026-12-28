@@ -18,6 +18,17 @@ use App\Math\Problem;
 interface DurablePracticeRepository
 {
     /**
+     * Explicitly abandon a round under its session-row lock. Used by the
+     * deployment cutover fail-safe for legacy non-durable rounds (created
+     * by the old service after migration 002): their history and attempts
+     * are PRESERVED; only the active status is retired. Returns true when
+     * the round was active and owned by the guest and has now been
+     * abandoned; false when there was nothing to abandon (not active, not
+     * owned, or already abandoned).
+     */
+    public function abandonRound(string $sessionId, int $profileId): bool;
+
+    /**
      * Atomically: lock the guest row, abandon any currently active round
      * for this guest, create a new round, and persist its first question.
      * Prevents two concurrent starts from producing two active rounds.

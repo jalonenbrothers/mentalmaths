@@ -99,11 +99,49 @@ final class PracticeService
     public function state(int $profileId): array
     {
         $stats = $this->rounds->stats($profileId);
-        $round = $this->rounds->findActiveRound($profileId) ?? $this->rounds->findCompletedRound($profileId);
+        $round = $this->reconciledActiveRound($profileId);
+        $round ??= $this->rounds->findCompletedRound($profileId);
         if ($round === null) {
             return ['game' => null, 'stats' => $stats];
         }
-        return ['game' => $this->gameView((string) $round['id'], $round), 'stats' => $stats];
+        $view = $this->gameView((string) $round['id'], $round);
+        // Defence in depth: never render a resumable game without its
+        // persisted question (a legacy round could slip through only if
+        // its question vanished mid-reconciliation).
+        if ($view['question'] === null) {
+            return ['game' => null, 'stats' => $stats];
+        }
+        return ['game' => $view, 'stats' => $stats];
+    }
+
+    /**
+     * Deployment-cutover fail-safe (the promise migration 002 documents):
+     * the OLD service — still running between migration 002 and the PR C
+     * cutover — can create 'active' rounds with NO durable questions.
+     * Such a round is unrecoverable by design; it is explicitly abandoned
+     * under its session-row lock (history and attempts preserved, never
+     * fabricated), and never offered as a resumable game. Durable rounds
+     * are untouched. The loop handles a guest with several legacy rows:
+     * each is reconciled until a genuinely durable active round (or none)
+     * remains.
+     *
+     * @return array<string,mixed>|null
+     */
+    private function reconciledActiveRound(int $profileId): ?array
+    {
+        for ($i = 0; $i < 10; $i++) {
+            $round = $this->rounds->findActiveRound($profileId);
+            if ($round === null) {
+                return null;
+            }
+            $stored = $this->rounds->questionWithIdentity((string) $round['id'], (int) $round['current_question_no']);
+            if ($stored !== null) {
+                return $round; // genuinely durable: resume unaltered
+            }
+            // Legacy non-durable round: retire it explicitly, keep history.
+            $this->rounds->abandonRound((string) $round['id'], $profileId);
+        }
+        return null;
     }
 
     /** @param array<string,mixed> $round */

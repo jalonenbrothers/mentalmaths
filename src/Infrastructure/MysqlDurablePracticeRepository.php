@@ -28,6 +28,27 @@ final class MysqlDurablePracticeRepository implements DurablePracticeRepository
         // here is DML and genuinely transactional.
     }
 
+    public function abandonRound(string $sessionId, int $profileId): bool
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $stmt = $this->pdo->prepare('SELECT * FROM practice_sessions WHERE id = ? FOR UPDATE');
+            $stmt->execute([$sessionId]);
+            $round = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($round === false || (int) $round['profile_id'] !== $profileId || $round['status'] !== 'active') {
+                $this->pdo->commit();
+                return false;
+            }
+            $update = $this->pdo->prepare("UPDATE practice_sessions SET status = 'abandoned', abandoned_at = CURRENT_TIMESTAMP WHERE id = ?");
+            $update->execute([$sessionId]);
+            $this->pdo->commit();
+            return true;
+        } catch (Throwable $e) {
+            $this->rollback();
+            throw $e;
+        }
+    }
+
     public function startRound(string $sessionId, int $profileId, string $skill, string $difficulty, int $total, Problem $firstQuestion): void
     {
         $this->pdo->beginTransaction();

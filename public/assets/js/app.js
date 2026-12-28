@@ -54,6 +54,13 @@
   function renderGame({ revealLastFeedback = false } = {}) {
     const game = state.game;
     if (!game) { changeView('home'); return; }
+    // Cutover fail-safe: an active game without its persisted question
+    // (a legacy non-durable round) must never break the page — treat it
+    // as "no resumable round". The backend retires these; this guard is
+    // defence in depth.
+    if (game.status === 'active' && !game.question) {
+      state.game = null; changeView('home'); return;
+    }
     lastChoices = { skill: game.skill, difficulty: game.difficulty };
     if (game.status === 'completed' && !revealLastFeedback) { renderResults(); return; }
     $('practice-mode').textContent = `${labels[game.skill]} · ${labels[game.difficulty]}`;

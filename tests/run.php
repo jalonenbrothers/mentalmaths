@@ -19,6 +19,14 @@ final class FakeDurableRepository implements DurablePracticeRepository
     public array $attempts = [];
     public int $starts = 0;
 
+    public function abandonRound(string $sessionId, int $profileId): bool
+    {
+        $round =& $this->rounds[$sessionId];
+        if ($round['profile_id'] !== $profileId || $round['status'] !== 'active') { return false; }
+        $round['status'] = 'abandoned';
+        $round['abandoned_at'] = 'x';
+        return true;
+    }
     public function startRound(string $sessionId, int $profileId, string $skill, string $difficulty, int $total, Problem $firstQuestion): void
     {
         $this->starts++;
@@ -32,7 +40,8 @@ final class FakeDurableRepository implements DurablePracticeRepository
     }
     public function findActiveRound(int $profileId): ?array
     {
-        foreach ($this->rounds as $round) {
+        // MySQL semantics: newest active round first.
+        foreach (array_reverse($this->rounds, true) as $round) {
             if ($round['profile_id'] === $profileId && $round['status'] === 'active') { return $round; }
         }
         return null;
@@ -220,6 +229,27 @@ test('Only the current guest can access a game', static function () use ($genera
     check($service->state(12)['game'] === null, 'Game leaked between guests');
     expects(LogicException::class, static fn () => $service->answer(12, $questionId, 2));
     expects(LogicException::class, static fn () => $service->answer(11, str_repeat('f', 32), 2), 'Foreign question identity accepted');
+});
+test('Legacy non-durable active rounds are retired, durable rounds resume unaltered', static function () use ($generator): void {
+    $repo = new FakeDurableRepository();
+    $service = new PracticeService($repo, $generator);
+    // A durable round in progress.
+    $durable = $service->start(21, 'addition', 'steady')['game'];
+    // Simulate the cutover window: the OLD service creates an active
+    // round with NO persisted question (non-durable, newer started_at).
+    $repo->rounds['legacy123'] = ['id' => 'legacy123', 'profile_id' => 21, 'skill' => 'mixed', 'difficulty' => 'starter',
+        'total_questions' => 10, 'correct_count' => 2, 'status' => 'active', 'current_question_no' => 1];
+    $repo->attempts['legacy123'] = [1 => ['submitted_answer' => 4, 'is_correct' => true]];
+    // state() retires the legacy round and NEVER offers it as resumable...
+    $state = $service->state(21);
+    check($state['game'] !== null, 'The durable round must still be offered');
+    check($state['game']['question'] !== null, 'No question:null game may ever be rendered');
+    check($repo->rounds['legacy123']['status'] === 'abandoned', 'Legacy round not retired');
+    check(isset($repo->attempts['legacy123'][1]), 'Legacy history must be preserved');
+    // ...and the durable round resumes at its exact position with feedback.
+    check($state['game']['number'] === $durable['number'], 'Durable position changed');
+    // Stats never counted the abandoned rounds.
+    check($state['stats']['sessions'] === 0, 'Abandoned rounds must not count');
 });
 test('Out-of-range user answers are rejected', static function () use ($generator): void {
     $repo = new FakeDurableRepository();
