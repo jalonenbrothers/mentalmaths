@@ -290,6 +290,29 @@ Content library, structured learning courses, problem-of-the-day, tutor voice re
 
 **Definition of done:** Behaviour and error cases documented; automated tests green; browser tested locally; no secret in Git; migration written if needed; accessible focus and instructions; privacy impact checked; README and progress backlog updated.
 
+## 6.5 Progress record (28 December 2026)
+
+- **M2.1 delivered:** PHPUnit dev-only; versioned migrations with a
+  fail-closed SHA-256 ledger (`bin/migrate.php`); isolated MariaDB
+  integration database; DB + HTTP API integration suites (15 tests at
+  delivery); CI integration job with a real MariaDB service; regression
+  tests for the 419 status-line and MYSQL_ATTR_FOUND_ROWS fixes; tracked
+  `scripts/dev-setup.sh` regenerating the deliberately untracked Docker
+  dev environment; one-command `scripts/test.sh`.
+- **M2.1.1 delivered (corrective pass per the M2.1 review):** destructive
+  test-bootstrap guard (naming namespace, reset marker, APP_ENV=testing,
+  host allowlist, dedicated admin credentials, `SELECT DATABASE()`
+  verification, config.local.php-proof spawned servers; the MM_BASE_URL
+  escape hatch removed in favour of non-destructive `scripts/smoke.sh`);
+  generated Docker image completeness (Composer, zip/unzip — fresh-clone
+  reproduction proven with vendor/ deleted); Apache/mod_php smoke job in
+  CI; migration failure markers with a --repair barrier and baseline
+  recording for pre-ledger schemas; README/plan/checklist aligned (no
+  more database/init or conflicting deployment guidance).
+- **M2.2 (next):** durable practice sessions — see the M2.1 review and
+  M2.2 developer handoff document for the state machine, migration 002,
+  concurrency model and the 20-case acceptance matrix.
+
 ## 7. Release gates: what is now true vs what remains unverified
 
 **Completed in supplied code:** modular source layout, PHP/Apache/MariaDB Docker definitions, phpMyAdmin, SQL bootstrap, domain generator, explainers, server-side game lifecycle, anonymous hashed guest token, database repository, responsive frontend, CSRF/session logic, eight unit tests and a CI workflow.

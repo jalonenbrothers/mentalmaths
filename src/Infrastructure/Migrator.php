@@ -11,13 +11,23 @@ use RuntimeException;
  *
  * Ledger: schema_migrations(name PK, checksum CHAR(64), applied_at).
  * Files: database/migrations/NNN_name.sql, applied in sorted name order.
- * Each file runs inside its own transaction and its SHA-256 is recorded.
  * M0-simple statement splitting on ';' — migration files must not contain
  * semicolons inside string literals, comments or routines (documented
  * constraint; complex migrations need a reviewed runner upgrade).
+ *
+ * MySQL/MariaDB DDL (CREATE/ALTER TABLE) implicitly commits and CANNOT
+ * run inside a transaction — so this runner deliberately does NOT wrap
+ * files in one. Instead it uses an explicit fail-closed failure marker:
+ * if any statement fails, a `FAILED::<name>` ledger row records the
+ * failure, and every subsequent invocation refuses to run until the
+ * operator repairs (bin/migrate.php --repair) after reconciling the
+ * partial schema by hand. DDL is not rollback-safe and this runner
+ * never pretends otherwise.
  */
 final class Migrator
 {
+    public const FAILED_PREFIX = 'FAILED::';
+
     public static function ensureLedger(PDO $pdo): void
     {
         $pdo->exec('CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -36,44 +46,9 @@ final class Migrator
     }
 
     /**
-     * @param list<string> $files Absolute paths of pending .sql files, in apply order.
-     * @return list<string> Basenames applied by this call.
-     */
-    public static function applyFiles(PDO $pdo, array $files): array
-    {
-        self::ensureLedger($pdo);
-        $done = [];
-        foreach ($files as $file) {
-            $name = basename($file);
-            $sql = file_get_contents($file);
-            if ($sql === false) {
-                throw new RuntimeException("Cannot read migration {$name}");
-            }
-            $checksum = hash('sha256', $sql);
-            // NOTE: MySQL/MariaDB DDL (CREATE/ALTER TABLE) implicitly commits
-            // and cannot run inside a transaction — a per-file wrapper would
-            // raise 'no active transaction' on commit. So this runner executes
-            // statements in sequence and records the ledger row only after
-            // every statement succeeded. A mid-file failure leaves partial
-            // schema with NO ledger row; the operator must resolve it before
-            // re-running (fail closed, never silently half-applied).
-            try {
-                foreach (self::statements($sql) as $statement) {
-                    $pdo->exec($statement);
-                }
-                $stmt = $pdo->prepare('INSERT INTO schema_migrations (name, checksum) VALUES (?, ?)');
-                $stmt->execute([$name, $checksum]);
-                $done[] = $name;
-            } catch (\Throwable $e) {
-                throw new RuntimeException("Migration {$name} failed: " . $e->getMessage(), 0, $e);
-            }
-        }
-        return $done;
-    }
-
-    /**
-     * Fail closed if an already-applied migration file has changed or gone
-     * missing — the ledger and the on-disk manifest must agree exactly.
+     * Fail closed if an already-applied migration file has since been
+     * edited or removed — the ledger and the on-disk manifest must agree
+     * exactly. Pending (unapplied) files are fine; they are applied next.
      *
      * @param array<string, string> $manifest Basename => sha256 of each on-disk file.
      */
@@ -83,6 +58,9 @@ final class Migrator
         $rows = $pdo->query('SELECT name, checksum FROM schema_migrations')->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as $row) {
             $name = (string) $row['name'];
+            if (str_starts_with($name, self::FAILED_PREFIX)) {
+                continue; // reported separately by assertNoFailures()
+            }
             if (!isset($manifest[$name])) {
                 throw new RuntimeException("Applied migration {$name} is missing from database/migrations — refusing to continue");
             }
@@ -91,8 +69,106 @@ final class Migrator
             }
             unset($manifest[$name]);
         }
-        // Remaining $manifest entries are simply unapplied (pending) files —
-        // allowed; bin/migrate.php applies them after this check.
+    }
+
+    /** @return list<string> failed migration names (marker rows present) */
+    public static function failures(PDO $pdo): array
+    {
+        self::ensureLedger($pdo);
+        $stmt = $pdo->prepare('SELECT name FROM schema_migrations WHERE name LIKE ?');
+        $stmt->execute([self::FAILED_PREFIX . '%']);
+        $rows = $stmt->fetchAll(PDO::FETCH_COLUMN);
+        return array_map(static fn (string $n): string => substr($n, strlen(self::FAILED_PREFIX)), $rows);
+    }
+
+    /** Refuse to continue while failure markers exist. */
+    public static function assertNoFailures(PDO $pdo): void
+    {
+        $failed = self::failures($pdo);
+        if ($failed !== []) {
+            throw new RuntimeException(
+                'A previous migration failed and was left partially applied: ' . implode(', ', $failed) . '. '
+                . 'Reconcile the schema manually (a partial DDL migration is NOT rolled back), '
+                . 'then run bin/migrate.php --repair to clear the marker.'
+            );
+        }
+    }
+
+    /** Clear failure markers after manual reconciliation (operator action). */
+    public static function clearFailures(PDO $pdo): void
+    {
+        self::ensureLedger($pdo);
+        $stmt = $pdo->prepare('DELETE FROM schema_migrations WHERE name LIKE ?');
+        $stmt->execute([self::FAILED_PREFIX . '%']);
+    }
+
+    /**
+     * Apply pending migration files in order. On failure, records a
+     * FAILED:: marker and throws — nothing else runs until --repair.
+     *
+     * @param list<string> $files Absolute paths of pending .sql files, in apply order.
+     * @return list<string> Basenames applied by this call.
+     */
+    public static function applyFiles(PDO $pdo, array $files): array
+    {
+        self::assertNoFailures($pdo);
+        $done = [];
+        foreach ($files as $file) {
+            $name = basename($file);
+            $sql = file_get_contents($file);
+            if ($sql === false) {
+                throw new RuntimeException("Cannot read migration {$name}");
+            }
+            $checksum = hash('sha256', $sql);
+            // No transaction wrapper: MySQL DDL auto-commits and this
+            // runner does not pretend otherwise (see class docblock).
+            try {
+                foreach (self::statements($sql) as $statement) {
+                    $pdo->exec($statement);
+                }
+                $stmt = $pdo->prepare('INSERT INTO schema_migrations (name, checksum) VALUES (?, ?)');
+                $stmt->execute([$name, $checksum]);
+                $done[] = $name;
+            } catch (\Throwable $e) {
+                $marker = $pdo->prepare('REPLACE INTO schema_migrations (name, checksum) VALUES (?, ?)');
+                $marker->execute([self::FAILED_PREFIX . $name, hash('sha256', 'failed: ' . $e->getMessage())]);
+                throw new RuntimeException(
+                    "Migration {$name} failed and is left PARTIALLY APPLIED: " . $e->getMessage()
+                    . '. Reconcile the schema manually, then run bin/migrate.php --repair.',
+                    0,
+                    $e
+                );
+            }
+        }
+        return $done;
+    }
+
+    /**
+     * Record a PRE-EXISTING schema as the baseline for a given migration
+     * file WITHOUT executing it (for environments whose schema predates
+     * the ledger). This is a PRESENCE check of expected tables, not a
+     * structural equivalence check: the owner must back up and compare
+     * the schema first. Requires the deliberate marker
+     * MM_ALLOW_BASELINE_RECORD=1.
+     *
+     * @param list<string> $expectedTables table names the file is expected to have created.
+     */
+    public static function recordBaseline(PDO $pdo, string $file, array $expectedTables): void
+    {
+        if ((string) (getenv('MM_ALLOW_BASELINE_RECORD') ?: '') !== '1') {
+            throw new RuntimeException('Baseline recording requires MM_ALLOW_BASELINE_RECORD=1 (owner action, after backing up and verifying the existing schema)');
+        }
+        $name = basename($file);
+        if (in_array($name, self::applied($pdo), true)) {
+            throw new RuntimeException("Migration {$name} is already recorded as applied");
+        }
+        $existing = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN) ?: [];
+        $missing = array_diff($expectedTables, $existing);
+        if ($missing !== []) {
+            throw new RuntimeException('Baseline check failed: expected tables missing: ' . implode(', ', $missing));
+        }
+        $stmt = $pdo->prepare('INSERT INTO schema_migrations (name, checksum) VALUES (?, ?)');
+        $stmt->execute([$name, hash('sha256', (string) file_get_contents($file))]);
     }
 
     /** @return list<string> */

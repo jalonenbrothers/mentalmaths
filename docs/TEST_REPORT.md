@@ -16,3 +16,28 @@ Date: 19 November 2026
 | Child privacy / accessibility audit | NOT EXECUTED | Requires manual and production-specific review. |
 
 **Important:** Do not treat these as complete production tests. Complete `docs/MANUAL_TEST_CHECKLIST.md` locally, then add the integration suite planned in Milestone 2 before public launch.
+
+---
+
+# Test report addendum — M2.1 and M2.1.1 (28 December 2026)
+
+**Baseline:** commit `dbfacbe` (M2.1), followed by the M2.1.1 corrective
+PR on branch `m2-1-1-safety-reproducibility`. CI evidence: GitHub Actions
+run `52293821638` (M2.1) — `unit-tests` and `integration-tests` jobs both
+green; the M2.1.1 run adds an `apache-smoke` job.
+
+| Check | Result | Notes |
+| --- | --- | --- |
+| PHP lint | PASS | `src/`, `public/`, `tests/`, `bin/` under PHP 8.4. |
+| Native unit tests | PASS | 8/8 (preserved unchanged from the starter). |
+| PHPUnit integration — database | PASS | Full round persistence; wrong-first-answer persistence (FOUND_ROWS regression); double submission scored once; unique `(session_id, question_no)` constraint; stats accuracy; session loss keeps DB stats. |
+| PHPUnit integration — HTTP API | PASS | Lifecycle over HTTP; CSRF 419 (status-line regression); invalid JSON 400; wrong method 405; bad skill 422; duplicate 409 without score inflation; cross-browser guest isolation; session loss. |
+| PHPUnit integration — destructive-bootstrap guard | PASS (M2.1.1) | Hostile/misconfigured `DB_TEST_NAME` values, non-local hosts, missing reset marker, missing dedicated admin credentials all refused with ZERO SQL executed. |
+| PHPUnit integration — migration runner | PASS (M2.1.1) | Repeated invocation no-op; edited/missing applied file rejected; bad SQL records a FAILED:: marker, blocks further runs, requires `--repair` after manual reconciliation (DDL partial state verified to persist — no fake rollback). |
+| Apache/mod_php smoke (CI + dev) | PASS (M2.1.1) | `scripts/smoke.sh` + CI `apache-smoke` job: home/health/assets 200; `src`, `.env`, `.git`, SQL and `bin/migrate.php` all 403 (the `bin/` gap was caught by the smoke script and closed); CSRF POST 419 over mod_php; 422; 405. |
+| Fresh-clone reproduction | PASS (M2.1.1) | `vendor/` deleted; generated image rebuilt; `scripts/test.sh` installed Composer deps in-container and ran all suites green. No host Composer assumed. |
+| Upgrade-path testing (M2.2) | PENDING | Migration 002 must be tested against a seeded M2.1 schema snapshot as well as a new database. |
+| Browser accessibility / child-privacy audit | NOT EXECUTED | Still requires manual, production-specific review (M2.3 backlog). |
+
+**Still not verified here:** staging deployment (owner action — see the
+M2_1 review handoff §4 for the non-destructive staging checklist).

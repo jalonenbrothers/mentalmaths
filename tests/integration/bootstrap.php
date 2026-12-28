@@ -2,100 +2,112 @@
 declare(strict_types=1);
 
 /**
- * PHPUnit bootstrap for the integration suite.
+ * PHPUnit bootstrap for the DESTRUCTIVE integration suite.
  *
- * Creates an ISOLATED MariaDB test database (never the dev database),
- * applies versioned migrations to it, and exposes it to tests via env
- * vars. Also spawns a throwaway `php -S` server for the HTTP tests
- * (unless MM_BASE_URL is set, in which case that URL is used instead).
+ * Creates an ISOLATED MariaDB test database (dropped and recreated per
+ * run — every safety rule in TestDatabaseGuard must pass first, with
+ * zero SQL executed on failure), applies versioned migrations, and
+ * spawns a throwaway `php -S` bound to that test database for the HTTP
+ * tests.
+ *
+ * The spawned HTTP processes get an explicit, isolated configuration:
+ * APP_CONFIG_FILE points at a nonexistent file so a real
+ * config.local.php can never override the test database settings.
+ *
+ * Deliberately NO MM_BASE_URL escape hatch: this suite never runs
+ * against an externally started server. Non-destructive smoke checks
+ * for dev/staging Apache live in scripts/smoke.sh instead.
  */
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
+require __DIR__ . '/TestDatabaseGuard.php'; // test helper, not autoloaded
 require __DIR__ . '/HttpClient.php'; // test helper, not autoloaded
 
-$env = static fn (string $n, string $f = ''): string => (string) (getenv($n) ?: $f);
+$guard = App\Tests\Integration\TestDatabaseGuard::fromEnvironment(array_merge($_ENV, getenv() ?: []));
+$guard->assertSafe();
 
-$testDb = $env('DB_TEST_NAME', 'mental_maths_test');
-$host = $env('DB_HOST', '127.0.0.1');
-$port = $env('DB_PORT', '3306');
-$adminUser = $env('DB_ROOT_USER', 'root');
-$adminPass = $env('DB_ROOT_PASSWORD', '');
-$appUser = $env('DB_USER', 'maths_app');
-$appPass = $env('DB_PASSWORD', '');
+$testDb = getenv('DB_TEST_NAME');
+$host = getenv('DB_HOST') ?: '127.0.0.1';
+$port = getenv('DB_PORT') ?: '3306';
+$adminUser = getenv('MM_TEST_ADMIN_USER');
+$adminPass = getenv('MM_TEST_ADMIN_PASSWORD');
+$appUser = getenv('DB_USER') ?: 'maths_app';
+$appPass = getenv('DB_PASSWORD') ?: '';
 
-if ($adminPass === '') {
-    fwrite(STDERR, "Integration suite needs DB_ROOT_PASSWORD (test-database creation).\n");
-    exit(1);
-}
-
-// 1) Create the isolated test database and grant the app user access.
-$root = new PDO(
+// 1) Create the isolated test database with EXPLICIT credentials that
+//    bypass any config.local.php, then grant the app user access.
+$admin = new PDO(
     "mysql:host={$host};port={$port};charset=utf8mb4",
     $adminUser,
     $adminPass,
     [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
 );
-$root->exec("DROP DATABASE IF EXISTS `{$testDb}`");
-$root->exec("CREATE DATABASE `{$testDb}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
-$root->exec("GRANT ALL PRIVILEGES ON `{$testDb}`.* TO `{$appUser}`@'%' IDENTIFIED BY '" . addslashes($appPass) . "'");
-$root->exec('FLUSH PRIVILEGES');
+$admin->exec("DROP DATABASE IF EXISTS `{$testDb}`");
+$admin->exec("CREATE DATABASE `{$testDb}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+$admin->exec("GRANT ALL PRIVILEGES ON `{$testDb}`.* TO `{$appUser}`@'%'");
+$admin->exec('FLUSH PRIVILEGES');
 
-// 2) Point the application at the test database and apply migrations.
-putenv("DB_NAME={$testDb}");
-$config = require dirname(__DIR__, 2) . '/src/bootstrap.php';
-$pdo = App\Infrastructure\Database::connect($config);
+// 2) Migrate the test database using an EXPLICIT connection array (never
+//    merged with config.local.php), then VERIFY the connection really is
+//    inside the test database before any test runs.
+$testConfig = [
+    'DB_HOST' => $host,
+    'DB_PORT' => $port,
+    'DB_NAME' => $testDb,
+    'DB_USER' => $appUser,
+    'DB_PASSWORD' => $appPass,
+];
+$pdo = App\Infrastructure\Database::connect($testConfig);
+$actual = $pdo->query('SELECT DATABASE()')->fetchColumn();
+if ($actual !== $testDb) {
+    fwrite(STDERR, "Test connection landed on '" . ($actual ?: 'NULL') . "' instead of '{$testDb}' — aborting.\n");
+    exit(1);
+}
 $files = glob(dirname(__DIR__, 2) . '/database/migrations/*.sql') ?: [];
 sort($files);
 App\Infrastructure\Migrator::applyFiles($pdo, $files);
 
-// 3) HTTP endpoint for the API tests: either an explicitly provided
-//    MM_BASE_URL (e.g. the dev Apache container) or a throwaway php -S
-//    bound to this test database.
-if (($base = $env('MM_BASE_URL')) !== '') {
-    define('MM_HTTP_BASE', rtrim($base, '/'));
-    define('MM_HTTP_OWNED', false);
-} else {
-    $socket = '127.0.0.1:' . (string) random_int(18100, 18999);
-    $cmd = sprintf(
-        '%s -S %s -t %s 2>/dev/null',
-        escapeshellarg(PHP_BINARY),
-        $socket,
-        escapeshellarg(dirname(__DIR__, 2) . '/public')
-    );
-    $proc = proc_open($cmd, [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, [
-        'DB_HOST' => $host,
-        'DB_PORT' => $port,
-        'DB_NAME' => $testDb,
-        'DB_USER' => $appUser,
-        'DB_PASSWORD' => $appPass,
-        'MM_APP_ROOT' => dirname(__DIR__, 2),
-    ]);
-    if (!is_resource($proc)) {
-        fwrite(STDERR, "Could not spawn the HTTP test server.\n");
-        exit(1);
-    }
-    // Wait for the server to answer.
-    $deadline = microtime(true) + 10;
-    do {
-        $status = @curl_http_code("http://{$socket}/health.php");
-        usleep(100_000);
-    } while ($status === 0 && microtime(true) < $deadline);
-    register_shutdown_function(static function () use ($proc): void {
-        proc_terminate($proc);
-        proc_close($proc);
-    });
-    define('MM_HTTP_BASE', "http://{$socket}");
-    define('MM_HTTP_OWNED', true);
+// 3) Spawn the throwaway HTTP server, bound to the same explicit,
+//    config.local.php-proof environment.
+$socket = '127.0.0.1:' . (string) random_int(18100, 18999);
+$cmd = sprintf(
+    '%s -S %s -t %s 2>/dev/null',
+    escapeshellarg(PHP_BINARY),
+    $socket,
+    escapeshellarg(dirname(__DIR__, 2) . '/public')
+);
+$proc = proc_open($cmd, [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, [
+    'DB_HOST' => $host,
+    'DB_PORT' => $port,
+    'DB_NAME' => $testDb,
+    'DB_USER' => $appUser,
+    'DB_PASSWORD' => $appPass,
+    'APP_ENV' => 'testing',
+    // Point APP_CONFIG_FILE at a nonexistent path so a real
+    // config.local.php can never override the explicit test settings.
+    'APP_CONFIG_FILE' => dirname(__DIR__, 2) . '/config.local.DOES-NOT-EXIST.php',
+]);
+if (!is_resource($proc)) {
+    fwrite(STDERR, "Could not spawn the HTTP test server.\n");
+    exit(1);
 }
-
-function curl_http_code(string $url): int
-{
-    $ch = curl_init($url);
+$deadline = microtime(true) + 10;
+do {
+    usleep(100_000);
+    $ch = curl_init("http://{$socket}/health.php");
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 10);
     curl_setopt($ch, CURLOPT_NOBODY, true);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 5);
     curl_exec($ch);
-    $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $up = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE) === 200;
     curl_close($ch);
-    return $code;
+} while (!$up && microtime(true) < $deadline);
+if (!$up) {
+    fwrite(STDERR, "The HTTP test server did not come up.\n");
+    exit(1);
 }
+register_shutdown_function(static function () use ($proc): void {
+    proc_terminate($proc);
+    proc_close($proc);
+});
+define('MM_HTTP_BASE', "http://{$socket}");

@@ -4,18 +4,36 @@ declare(strict_types=1);
 /**
  * Versioned SQL migrations (CLI only).
  *
- * Usage:  php bin/migrate.php            Apply pending migrations.
- *         php bin/migrate.php --status  Show ledger vs manifest.
+ * Usage:
+ *   php bin/migrate.php                 Apply pending migrations.
+ *   php bin/migrate.php --status         Show ledger vs manifest, failures.
+ *   php bin/migrate.php --repair        Clear FAILED:: markers after manual
+ *                                       reconciliation, then apply pending.
+ *   php bin/migrate.php --record-baseline=NNN_name.sql
+ *                                       Record a pre-existing schema as the
+ *                                       baseline for that file WITHOUT
+ *                                       executing it (needs
+ *                                       MM_ALLOW_BASELINE_RECORD=1; owner
+ *                                       action after backing up).
  *
- * Configuration comes from the environment / config.local.php:
- * DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD (same as the app).
- * Optionally DB_ROOT_PASSWORD to CREATE DATABASE IF NOT EXISTS first
- * (development convenience only).
+ * Configuration: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD via the
+ * environment or config.local.php. Optionally DB_ROOT_PASSWORD to
+ * CREATE DATABASE IF NOT EXISTS first (development convenience only —
+ * the web application never needs root credentials).
  */
 
 if (PHP_SAPI !== 'cli') {
     http_response_code(403);
     exit("CLI only\n");
+}
+
+$flags = array_slice($argv, 1);
+$wantsRepair = in_array('--repair', $flags, true);
+$baseline = null;
+foreach ($flags as $flag) {
+    if (str_starts_with($flag, '--record-baseline=')) {
+        $baseline = substr($flag, strlen('--record-baseline='));
+    }
 }
 
 $appRoot = dirname(__DIR__);
@@ -43,13 +61,49 @@ foreach ($files as $f) {
     $manifest[basename($f)] = hash('sha256', (string) file_get_contents($f));
 }
 
+if ($baseline !== null) {
+    $path = $dir . '/' . basename($baseline);
+    if (!is_file($path)) {
+        fwrite(STDERR, "Unknown migration file: {$baseline}\n");
+        exit(1);
+    }
+    // Expected tables for the known baseline files; extend when adding
+    // baselines for later migrations.
+    $expected = match (basename($baseline)) {
+        '001_init.sql' => ['guest_profiles', 'practice_sessions', 'attempts'],
+        default => [],
+    };
+    if ($expected === []) {
+        fwrite(STDERR, 'No baseline table list known for ' . basename($baseline) . " — refusing.\n");
+        exit(1);
+    }
+    App\Infrastructure\Migrator::recordBaseline($pdo, $path, $expected);
+    echo 'Recorded ' . basename($baseline) . " as the baseline (pre-existing schema; presence check only — back up first!).\n";
+    exit(0);
+}
+
+if ($wantsRepair) {
+    $failed = App\Infrastructure\Migrator::failures($pdo);
+    if ($failed === []) {
+        echo "No failure markers to repair.\n";
+    } else {
+        App\Infrastructure\Migrator::clearFailures($pdo);
+        echo 'Cleared failure marker(s): ' . implode(', ', $failed) . "\n";
+        echo "Operator confirmation assumed: the partial schema was reconciled manually.\n";
+    }
+}
+
 App\Infrastructure\Migrator::verifyManifest($pdo, $manifest);
 
 $applied = App\Infrastructure\Migrator::applied($pdo);
+$failed = App\Infrastructure\Migrator::failures($pdo);
 $pending = array_values(array_filter($files, static fn (string $f): bool => !in_array(basename($f), $applied, true)));
 
-if ($argc > 1 && $argv[1] === '--status') {
-    printf("Applied: %d, pending: %d\n", count($applied), count($pending));
+if (in_array('--status', $flags, true)) {
+    printf("Applied: %d, pending: %d, failed: %d\n", count($applied) - count($failed), count($pending), count($failed));
+    foreach ($failed as $f) {
+        echo "  FAILED marker: {$f} (run --repair after manual reconciliation)\n";
+    }
     foreach ($pending as $f) {
         echo '  pending: ' . basename($f) . "\n";
     }

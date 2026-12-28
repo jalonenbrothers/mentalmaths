@@ -33,13 +33,18 @@ jobs:
           --health-cmd "healthcheck.sh --connect --innodb_initialized"
           --health-interval 5s --health-timeout 5s --health-retries 30
     env:
+      # Destructive-test guard (tests/integration/bootstrap.php refuses
+      # to run — with zero SQL executed — unless ALL of these hold).
+      MM_ALLOW_TEST_DB_RESET: '1'
+      APP_ENV: testing
+      DB_TEST_NAME: mental_maths_test
+      MM_TEST_ADMIN_USER: root
+      MM_TEST_ADMIN_PASSWORD: ci-root-password
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
       DB_NAME: mental_maths
       DB_USER: maths_app
       DB_PASSWORD: ci-db-password
-      DB_ROOT_USER: root
-      DB_ROOT_PASSWORD: ci-root-password
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -53,3 +58,59 @@ jobs:
         run: php bin/migrate.php
       - name: Integration suite (isolated test DB + HTTP API)
         run: vendor/bin/phpunit
+
+  # Apache/mod_php-specific regression job. The 419 CSRF bug was a
+  # mod_php + Apache status-line failure that php -S cannot reproduce,
+  # so this job runs the real server pair and the non-destructive
+  # smoke script against a scratch, disposable database.
+  apache-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start MariaDB (scratch, disposable)
+        run: |
+          docker network create mm-ci
+          docker run -d --name mm-db --network mm-ci \
+            -e MARIADB_DATABASE=mental_maths \
+            -e MARIADB_USER=maths_app \
+            -e MARIADB_PASSWORD=ci-db-password \
+            -e MARIADB_ROOT_PASSWORD=ci-root-password \
+            mariadb:11.4
+      - name: Start Apache + mod_php with the repo as document root
+        run: |
+          cat > /tmp/site.conf <<'CONF'
+          <VirtualHost *:80>
+              ServerName localhost
+              DocumentRoot /var/www/html
+              <Directory /var/www/html>
+                  Options -Indexes -MultiViews
+                  AllowOverride All
+                  Require all granted
+              </Directory>
+          </VirtualHost>
+          CONF
+          docker run -d --name mm-web --network mm-ci -p 8088:80 \
+            -v "$PWD:/var/www/html:ro" \
+            -v /tmp/site.conf:/etc/apache2/sites-available/000-default.conf:ro \
+            -e DB_HOST=mm-db -e DB_PORT=3306 -e DB_NAME=mental_maths \
+            -e DB_USER=maths_app -e DB_PASSWORD=ci-db-password \
+            php:8.4-apache
+          docker exec mm-web docker-php-ext-install pdo_mysql
+          docker exec mm-web a2enmod rewrite headers
+          docker restart mm-web
+          for i in $(seq 1 30); do
+            docker exec mm-db healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec -e DB_HOST=mm-db -e DB_PORT=3306 -e DB_NAME=mental_maths \
+            -e DB_USER=maths_app -e DB_PASSWORD=ci-db-password mm-web php bin/migrate.php
+      - name: Non-destructive Apache smoke (419/405/422/403/200 + hardening)
+        run: |
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://localhost:8088/health.php && break
+            sleep 2
+          done
+          bash scripts/smoke.sh http://localhost:8088
+      - name: Teardown
+        if: always()
+        run: docker rm -f mm-web mm-db && docker network rm mm-ci

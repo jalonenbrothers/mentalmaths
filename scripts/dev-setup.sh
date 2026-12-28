@@ -20,10 +20,16 @@ mkdir -p docker
 
 cat > Dockerfile <<'DOCKERFILE'
 FROM php:8.4-apache
-RUN docker-php-ext-install pdo_mysql \
+# Dev-only image: pdo_mysql (app) + the extensions PHPUnit 11 and the curl
+# based HTTP test client need (dom, mbstring, tokenizer, xml, xmlwriter and
+# curl ship with the base image) + Composer for the dev-only test tooling.
+RUN apt-get update && apt-get install -y --no-install-recommends unzip libzip-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && docker-php-ext-install pdo_mysql zip \
     && a2enmod rewrite headers \
     && printf 'ServerTokens Prod\nServerSignature Off\n' > /etc/apache2/conf-available/security-extra.conf \
-    && a2enconf security-extra
+    && a2enconf security-extra \
+    && curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
 # DEV ONLY: the document root is the REPOSITORY ROOT on purpose — this
 # simulates the shared-hosting layout (repo deployed into public_html) so
 # the root .htaccess does all routing and hardening work in development,
