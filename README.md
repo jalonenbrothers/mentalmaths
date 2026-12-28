@@ -154,8 +154,13 @@ The first build deliberately avoids scoring pressure and competition. Accuracy i
      (`mental_maths_test`, dropped and recreated per run) plus HTTP API
      tests through a throwaway `php -S` bound to that test database.
 - Dev URLs: app `http://localhost:8088`, phpMyAdmin `http://localhost:8089`.
-- Dev-only Composer: `composer install` pulls **PHPUnit only**
-  (`require-dev`); the application itself has zero runtime packages.
+- Dev-only Composer manifests live at `composer.dev.json` and
+  `composer.dev.lock`. Run `COMPOSER=composer.dev.json composer install`
+  inside the PHP 8.4 development environment to install PHPUnit; CI and
+  `scripts/test.sh` already do this. There is deliberately **no root
+  `composer.json`**: the running application uses `src/bootstrap.php`
+  autoloading and has zero runtime Composer dependencies. This prevents
+  Hostinger's Git deployment from attempting an unnecessary dev install.
 
 ### Versioned migrations
 
@@ -211,6 +216,23 @@ cross-browser isolation; **no correct-answer leakage before submission**.
 
 ## Staging deployment (shared hosting, git-push)
 
+### Hostinger automatic Git deployment / Composer
+
+Hostinger's Git deploy auto-runs Composer if a root `composer.json` is
+present. This project has **no runtime Composer packages**, so the
+PHPUnit-only manifest and lock are deliberately named `composer.dev.*`;
+Hostinger does not need to run Composer during deployment. Keep
+`vendor/` ignored and out of the webroot, and do **not** use
+`--ignore-platform-reqs` or `composer update` on the host as a workaround.
+
+Configure the **website PHP** to 8.4 or later and enable `pdo_mysql`.
+Hostinger's **CLI PHP** version can differ from the website PHP version;
+check `php -v` over SSH before running `php bin/migrate.php`, and use an
+explicit PHP 8.4 binary for CLI migrations if needed. A no-Composer Git
+checkout does not automatically apply database migrations; apply them
+separately, with backups and the staging cutover procedure below.
+
+
 The repository root is designed to be deployed **directly into the
 document root** (`public_html`) of a shared host, exactly like the other
 MVP apps — with the application still living safely inside `public/`:
@@ -218,7 +240,8 @@ MVP apps — with the application still living safely inside `public/`:
 - **Root `.htaccess`** (Apache, `AllowOverride All` required):
   - denies every sensitive path outright (`src/`, `tests/`, `database/`,
     `docs/`, `scripts/`, `docker/`, `.git/`, `.env*`,
-    `config.local.php`, compose/Docker files) with 403;
+    `config.local.php`, `composer.dev.json`, `composer.dev.lock`,
+    compose/Docker files) with 403;
   - rewrites everything else into `public/`;
   - belt-and-braces `<FilesMatch>` block denies dotfiles and
     `.env/.sql/.log/.ini/.conf/.sh/.md` files even if mod_rewrite is off.
